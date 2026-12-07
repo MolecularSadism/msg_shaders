@@ -13,3 +13,7 @@ concurrency:
 jobs:
   ci:
     uses: MolecularSadism/msg_ci_templates/.github/workflows/bevy-0.19-ci.yaml@main
+    with:
+      # The template's defaults plus lavapipe (software Vulkan): `cargo test
+      # --all-targets` runs the GPU benches once, and the runners have no GPU.
+      system-dependencies: 'pkg-config libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev mesa-vulkan-drivers'
