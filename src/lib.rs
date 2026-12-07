@@ -12,7 +12,8 @@
 //!   warps the camera's rendered view each frame. Mark your 2D camera with [`LensingHoleCamera`]
 //!   and attach [`LightDeflector`] sources (lens, ring, or line shapes) to entities; an optional
 //!   [`BlackHoleOverlay`] draws a photon ring, event horizon and optional [`AccretionDisc`] on top
-//!   of the warp, so a hole's deflector bends only what lies behind it.
+//!   of the warp, so a hole's deflector bends only what lies behind it. A [`BackdropLens`] hole
+//!   is drawn partway through the 2D pass instead, so it bends only the layers behind its Z.
 //! - [`ColorQuantizationPlugin`] — nearest-palette color quantization in Oklab space with optional
 //!   Bayer dithering, as a reusable material and a WGSL function library for other shaders.
 //! - [`PixelationPlugin`] — world-anchored pixelation, likewise a material plus a WGSL function
@@ -55,6 +56,8 @@ mod quantize_material;
 
 use bevy::prelude::*;
 use bevy::render::extract_component::ExtractComponent;
+#[cfg(feature = "render_2d")]
+use bevy::transform::helper::TransformHelper;
 #[cfg(feature = "render_2d")]
 pub use lensing_field::{
     LENSING_FIELD_RES, LensingFieldPlugin, LensingFieldSettings, LensingFieldTextures,
@@ -100,13 +103,13 @@ pub use pixel_planet::{
 
 pub mod prelude {
     pub use super::{
-        AccretionDisc, BlackHole, BlackHoleColors, BlackHoleGeometry, BlackHoleOverlay,
-        BlackHolePlugin, BlackHoleQuantization, ColorQuantizationPlugin, ColorQuantizeMaterial,
-        ColorQuantizeUniforms, DitherPattern, HoleQuantization, LensingHoleCamera,
-        LensingHolePlugin, MAX_NEBULA_LAYERS, MAX_PALETTE_COLORS, MAX_RING_COLORS, MAX_STAR_LAYERS,
-        Nebula, NebulaLayer, NebulaMaterial, NebulaPlugin, PhotonRingPattern, PixelateConfig,
-        PixelateMaterial, PixelationPlugin, QuantizationConfig, QuantizePixelateMaterial, RingEdge,
-        StarLayer, lens_capture_extent,
+        AccretionDisc, BackdropLens, BlackHole, BlackHoleColors, BlackHoleGeometry,
+        BlackHoleOverlay, BlackHolePlugin, BlackHoleQuantization, ColorQuantizationPlugin,
+        ColorQuantizeMaterial, ColorQuantizeUniforms, DitherPattern, HoleQuantization,
+        LensingGatherSystems, LensingHoleCamera, LensingHolePlugin, MAX_NEBULA_LAYERS,
+        MAX_PALETTE_COLORS, MAX_RING_COLORS, MAX_STAR_LAYERS, Nebula, NebulaLayer, NebulaMaterial,
+        NebulaPlugin, PhotonRingPattern, PixelateConfig, PixelateMaterial, PixelationPlugin,
+        QuantizationConfig, QuantizePixelateMaterial, RingEdge, StarLayer, lens_capture_extent,
     };
     #[cfg(feature = "render_2d")]
     pub use super::{
@@ -514,7 +517,7 @@ fn disc_data(
             translation.x,
             translation.y,
             rotation.to_euler(EulerRot::ZYX).0,
-            outer * hole.size * std::f32::consts::SQRT_2,
+            outer * hole.size,
         ),
         axis_scale: (mirror * hole.size).extend(0.0).extend(0.0),
     }
@@ -584,6 +587,7 @@ impl Plugin for LensingHolePlugin {
         app.register_type::<BlackHoleOverlay>();
         app.register_type::<AccretionDisc>();
         app.register_type::<LensingHoleCamera>();
+        app.register_type::<BackdropLens>();
         // `drive_lensing` seeds the deflection-source array with the black-hole
         // `Lens` sources; `pack_deflection_sources` appends the generic shapes
         // (components + one-shot requests) after it.
@@ -594,12 +598,23 @@ impl Plugin for LensingHolePlugin {
                 drive_lensing,
                 lensing_field::sources::pack_deflection_sources,
             )
-                .chain(),
+                .chain()
+                .in_set(LensingGatherSystems),
         );
         #[cfg(not(feature = "render_2d"))]
-        app.add_systems(Update, drive_lensing);
+        app.add_systems(Update, drive_lensing.in_set(LensingGatherSystems));
     }
 }
+
+/// The `Update` systems that read where the [`LensingHoleCamera`], every
+/// [`BlackHoleOverlay`] and every [`LightDeflector`] are this frame.
+///
+/// They compute each placement from the `Transform`s, so the lenses land where
+/// this frame's camera sees them. Order this set after every system that moves
+/// the camera or a lens (follow, shake, parallax), or a lens is drawn where the
+/// previous frame left it.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LensingGatherSystems;
 
 /// Marker for the orthographic camera the lensing display renders against.
 ///
@@ -610,6 +625,21 @@ impl Plugin for LensingHolePlugin {
 #[derive(Component, Debug, Clone, Copy, Reflect, Default, ExtractComponent)]
 #[reflect(Component)]
 pub struct LensingHoleCamera;
+
+/// Puts a lens behind the scene: a [`BlackHoleOverlay`] and `Lens`
+/// [`LightDeflector`] on the same entity bend only what is drawn at or behind
+/// the entity's own Z, and everything in front of it covers the hole unbent.
+///
+/// The lensing pass draws such a hole before the 2D opaque pass, over the
+/// transparent layers at or behind its Z; opaque and alpha-masked items and the
+/// transparent layers in front of it are drawn over the hole. It bends by its
+/// `Lens` shape directly rather than through the simulated field. It therefore
+/// follows the hole without lag but carries none of the field's history: no
+/// wake, no ripples. Fixed at spawn: the backdrop and the scene are separate
+/// passes. With several in view, the frontmost one's Z cuts the scene for all.
+#[derive(Component, Debug, Clone, Copy, Reflect, Default)]
+#[reflect(Component)]
+pub struct BackdropLens;
 
 /// Visual photon-sphere and event-horizon hole rendered around a world point.
 ///
@@ -830,89 +860,31 @@ pub fn lens_capture_extent(viewport_world_size: Vec2) -> Vec2 {
     Vec2::splat(viewport_world_size.length())
 }
 
-/// Gathers every visible [`BlackHoleOverlay`] into the visual lens array — the
-/// photon-ring / event-horizon discs the display pass draws — and computes the
-/// canvas geometry the field is sampled over.
-///
-/// It reads the [`LensingHoleCamera`]'s orthographic projection to derive the
-/// canvas center (the camera position) and the square canvas extent (the
-/// viewport diagonal, see [`lens_capture_extent`]). The deflection that warps
-/// the scene is gathered separately from [`LightDeflector`] sources by
-/// `pack_deflection_sources`; this only feeds the display pass.
-///
-/// To keep the per-fragment loop cheap with many overlays, the active set is
-/// culled on the CPU: overlays with negligible size are dropped, and those whose
-/// halo AABB does not intersect the canvas square are frustum-culled. Survivors
-/// are sorted by influence and capped to [`MAX_LENSES`], then written into
-/// `LensingFieldExtractSource` for extraction to the render world.
+/// One pass's visible holes: the photon-ring / event-horizon lenses, weighted
+/// for the [`MAX_LENSES`] cap, and the accretion discs.
 #[cfg(feature = "render_2d")]
-fn drive_lensing(
-    q_camera: Query<(&Projection, &GlobalTransform), With<LensingHoleCamera>>,
-    q_holes: Query<(
-        &BlackHoleOverlay,
-        &GlobalTransform,
-        Option<&HoleQuantization>,
-    )>,
-    time: Res<Time>,
-    field_textures: Option<Res<lensing_field::LensingFieldTextures>>,
-    field_settings: Option<Res<lensing_field::LensingFieldSettings>>,
-    mut field_source: Option<ResMut<lensing_field::extract::LensingFieldExtractSource>>,
-    mut images: ResMut<Assets<Image>>,
-    // Cached (palette key, LUT handle). The strong handle keeps the baked image
-    // alive; it is rebuilt only when the ring palette changes.
-    mut lut_cache: Local<Option<(u64, Handle<Image>)>>,
-) {
-    let Ok((Projection::Orthographic(ortho), camera_gt)) = q_camera.single() else {
-        return;
-    };
+#[derive(Default)]
+struct LensGather {
+    survivors: Vec<(f32, LensData)>,
+    discs: Vec<DiscData>,
+}
 
-    let canvas_center = camera_gt.translation().truncate();
-    let canvas_extent = lens_capture_extent(ortho.area.size());
-
-    // Canvas AABB for frustum culling. A lens contributes only if its halo
-    // (`center ± size`) overlaps this square.
-    let half = canvas_extent * 0.5;
-    let canvas_min = canvas_center - half;
-    let canvas_max = canvas_center + half;
-
-    // Survivors carry an influence weight for sorting when capping to MAX_LENSES.
-    let mut survivors: Vec<(f32, LensData)> = Vec::new();
-    // The photon ring / shadow edge can be palette-quantized; the first lens
-    // carrying a `HoleQuantization` provides the palette for the whole pass.
-    let mut quantization: Option<ColorQuantizeUniforms> = None;
-    let elapsed = time.elapsed_secs_f64();
-    let mut discs: Vec<DiscData> = Vec::new();
-
-    for (hole, gt, quant) in &q_holes {
-        if hole.size <= 1e-3 {
-            continue;
-        }
-        let center = gt.translation().truncate();
-        // Halo AABB vs canvas AABB.
-        if center.x + hole.size < canvas_min.x
-            || center.x - hole.size > canvas_max.x
-            || center.y + hole.size < canvas_min.y
-            || center.y - hole.size > canvas_max.y
-        {
-            continue;
-        }
-
-        if quantization.is_none()
-            && let Some(q) = quant
-        {
-            quantization = Some(q.to_uniforms());
-        }
-
+#[cfg(feature = "render_2d")]
+impl LensGather {
+    /// Adds `hole`, placed by `gt`, with its disc spun to `elapsed` seconds.
+    fn push(&mut self, hole: &BlackHoleOverlay, gt: &GlobalTransform, elapsed: f64) {
         if let Some(disc) = &hole.disc {
-            if discs.len() < MAX_DISCS {
-                discs.push(disc_data(hole, disc, gt, looped_time(elapsed, disc.spin)));
+            if self.discs.len() < MAX_DISCS {
+                self.discs
+                    .push(disc_data(hole, disc, gt, looped_time(elapsed, disc.spin)));
             } else {
                 warn_once!(
-                    "more than {MAX_DISCS} accretion discs in view; drawing the first {MAX_DISCS}"
+                    "more than {MAX_DISCS} accretion discs in one lens pass; drawing the first {MAX_DISCS}"
                 );
             }
         }
 
+        let center = gt.translation().truncate();
         // Z-rotation of the hole entity, used by the shader to turn the photon
         // ring pattern with the hole; the pixel grid stays screen-aligned.
         let rotation = gt.rotation().to_euler(EulerRot::ZYX).0;
@@ -923,7 +895,7 @@ fn drive_lensing(
 
         // Larger, brighter holes win a slot first when the cap is exceeded.
         let influence = hole.size * hole.photon_ring_intensity;
-        survivors.push((
+        self.survivors.push((
             influence,
             LensData {
                 center_size_shadow: Vec4::new(center.x, center.y, hole.size, hole.shadow_radius),
@@ -944,12 +916,120 @@ fn drive_lensing(
         ));
     }
 
-    if survivors.len() > MAX_LENSES {
-        survivors.sort_by(|a, b| b.0.total_cmp(&a.0));
-        survivors.truncate(MAX_LENSES);
+    /// The lenses, the most influential first when capped to [`MAX_LENSES`],
+    /// and the discs.
+    fn finish(mut self) -> (Vec<LensData>, Vec<DiscData>) {
+        if self.survivors.len() > MAX_LENSES {
+            self.survivors.sort_by(|a, b| b.0.total_cmp(&a.0));
+            self.survivors.truncate(MAX_LENSES);
+        }
+        let lenses = self.survivors.into_iter().map(|(_, lens)| lens).collect();
+        (lenses, self.discs)
+    }
+}
+
+/// Gathers every visible [`BlackHoleOverlay`] into the visual lens array — the
+/// photon-ring / event-horizon discs the display pass draws — and computes the
+/// canvas geometry the field is sampled over.
+///
+/// It reads the [`LensingHoleCamera`]'s orthographic projection to derive the
+/// canvas center (the camera position) and the square canvas extent (the
+/// viewport diagonal, see [`lens_capture_extent`]). The deflection that warps
+/// the scene is gathered separately from [`LightDeflector`] sources by
+/// `pack_deflection_sources`; this only feeds the display pass.
+///
+/// To keep the per-fragment loop cheap with many overlays, the active set is
+/// culled on the CPU: overlays with negligible size are dropped, and those whose
+/// halo AABB does not intersect the canvas square are frustum-culled. Survivors
+/// are sorted by influence and capped to [`MAX_LENSES`], then written into
+/// `LensingFieldExtractSource` for extraction to the render world. A
+/// [`BackdropLens`] goes to the backdrop set instead, whose cut its Z raises.
+#[cfg(feature = "render_2d")]
+fn drive_lensing(
+    q_camera: Query<(Entity, &Projection), With<LensingHoleCamera>>,
+    q_holes: Query<(
+        Entity,
+        &BlackHoleOverlay,
+        Option<&HoleQuantization>,
+        Has<BackdropLens>,
+    )>,
+    transforms: TransformHelper,
+    time: Res<Time>,
+    field_textures: Option<Res<lensing_field::LensingFieldTextures>>,
+    field_settings: Option<Res<lensing_field::LensingFieldSettings>>,
+    mut field_source: Option<ResMut<lensing_field::extract::LensingFieldExtractSource>>,
+    mut images: ResMut<Assets<Image>>,
+    // Cached (palette key, LUT handle). The strong handle keeps the baked image
+    // alive; it is rebuilt only when the ring palette changes.
+    mut lut_cache: Local<Option<(u64, Handle<Image>)>>,
+) {
+    let Ok((camera, Projection::Orthographic(ortho))) = q_camera.single() else {
+        return;
+    };
+    let camera_gt = match transforms.compute_global_transform(camera) {
+        Ok(gt) => gt,
+        Err(err) => {
+            error!("lensing camera {camera}: {err}");
+            return;
+        }
+    };
+
+    let canvas_center = camera_gt.translation().truncate();
+    let canvas_extent = lens_capture_extent(ortho.area.size());
+
+    // Canvas AABB for frustum culling. A lens contributes only if its halo
+    // (`center ± size`) overlaps this square.
+    let half = canvas_extent * 0.5;
+    let canvas_min = canvas_center - half;
+    let canvas_max = canvas_center + half;
+
+    // The photon ring / shadow edge can be palette-quantized; the first lens
+    // carrying a `HoleQuantization` provides the palette for the whole pass.
+    let mut quantization: Option<ColorQuantizeUniforms> = None;
+    let elapsed = time.elapsed_secs_f64();
+    // Holes drawn over the whole scene, and backdrop holes drawn behind it.
+    let mut scene = LensGather::default();
+    let mut backdrop = LensGather::default();
+    let mut backdrop_cut: Option<f32> = None;
+
+    for (entity, hole, quant, behind) in &q_holes {
+        if hole.size <= 1e-3 {
+            continue;
+        }
+        let gt = match transforms.compute_global_transform(entity) {
+            Ok(gt) => gt,
+            Err(err) => {
+                error!("black hole {entity}: {err}");
+                continue;
+            }
+        };
+        let center = gt.translation().truncate();
+        // Halo AABB vs canvas AABB.
+        if center.x + hole.size < canvas_min.x
+            || center.x - hole.size > canvas_max.x
+            || center.y + hole.size < canvas_min.y
+            || center.y - hole.size > canvas_max.y
+        {
+            continue;
+        }
+
+        if quantization.is_none()
+            && let Some(q) = quant
+        {
+            quantization = Some(q.to_uniforms());
+        }
+
+        if behind {
+            let z = gt.translation().z;
+            backdrop_cut = Some(backdrop_cut.map_or(z, |cut| cut.max(z)));
+            backdrop.push(hole, &gt, elapsed);
+        } else {
+            scene.push(hole, &gt, elapsed);
+        }
     }
 
-    let survivor_lens_data: Vec<LensData> = survivors.into_iter().map(|(_, d)| d).collect();
+    let (scene_lenses, scene_discs) = scene.finish();
+    let (backdrop_lenses, backdrop_discs) = backdrop.finish();
 
     // Feed the visual lens array, canvas geometry, and ring palette into the
     // extract source for the display pass. The deflection field itself is driven
@@ -981,8 +1061,17 @@ fn drive_lensing(
                 .as_deref()
                 .unwrap_or(&lensing_field::LensingFieldSettings::default()),
             field_textures.as_deref(),
-            &survivor_lens_data,
-            &discs,
+            &scene_lenses,
+            &scene_discs,
+            lensing_field::extract::BackdropLensing {
+                cut_z: backdrop_cut,
+                lenses: backdrop_lenses
+                    .into_iter()
+                    .map(|lens| lens.snapped_to(&quant))
+                    .collect(),
+                discs: backdrop_discs,
+                sources: Vec::new(),
+            },
             canvas_center,
             canvas_extent,
             quant,
@@ -1089,5 +1178,99 @@ mod looped_time_tests {
         // A near-zero spin has no animation; the clock still must not run away.
         let t = looped_time(9.9e8, 0.0);
         assert!(t.is_finite() && (0.0..3600.0).contains(&t));
+    }
+}
+
+#[cfg(all(test, feature = "render_2d"))]
+mod lensing_gather_tests {
+    use super::*;
+    use bevy::transform::TransformPlugin;
+    use lensing_field::extract::LensingFieldExtractSource;
+
+    /// How far the camera and the hole's parent move every frame before the gather.
+    const STEP: Vec2 = Vec2::new(30.0, -20.0);
+    /// The hole's offset from its parent.
+    const HOLE_OFFSET: Vec2 = Vec2::new(40.0, 10.0);
+
+    #[derive(Component)]
+    struct Mover;
+
+    fn move_before_gather(mut q_movers: Query<&mut Transform, With<Mover>>) {
+        for mut transform in &mut q_movers {
+            transform.translation += STEP.extend(0.0);
+        }
+    }
+
+    /// The gather systems, with a camera and a parented hole that move in `Update` before them.
+    struct GatherTestPlugin;
+
+    impl Plugin for GatherTestPlugin {
+        fn build(&self, app: &mut App) {
+            app.add_plugins((MinimalPlugins, TransformPlugin));
+            app.init_resource::<Assets<Image>>();
+            app.init_resource::<LensingFieldExtractSource>();
+            app.add_message::<LightDeflectionRequest>();
+            app.add_systems(
+                Update,
+                (
+                    drive_lensing,
+                    lensing_field::sources::pack_deflection_sources,
+                )
+                    .chain()
+                    .in_set(LensingGatherSystems),
+            );
+            app.add_systems(Update, move_before_gather.before(LensingGatherSystems));
+
+            app.world_mut().spawn((
+                Mover,
+                LensingHoleCamera,
+                Projection::Orthographic(OrthographicProjection {
+                    area: Rect::from_center_size(Vec2::ZERO, Vec2::splat(400.0)),
+                    ..OrthographicProjection::default_2d()
+                }),
+                Transform::default(),
+            ));
+            let parent = app.world_mut().spawn((Mover, Transform::default())).id();
+            app.world_mut().spawn((
+                BlackHoleOverlay {
+                    size: 10.0,
+                    ..default()
+                },
+                LightDeflector {
+                    shape: DeflectionShape::Lens {
+                        center: Vec2::ZERO,
+                        size: 10.0,
+                        inner_radius: 0.1,
+                    },
+                    strength: 1.0,
+                },
+                Transform::from_translation(HOLE_OFFSET.extend(0.0)),
+                ChildOf(parent),
+            ));
+        }
+    }
+
+    #[test]
+    fn lenses_are_gathered_where_this_frame_moved_them() {
+        let mut app = App::new();
+        app.add_plugins(GatherTestPlugin);
+        for frame in 1..=3 {
+            app.update();
+            let moved = STEP * frame as f32;
+            let source = app.world().resource::<LensingFieldExtractSource>();
+            assert_eq!(source.canvas_center_extent.xy(), moved, "frame {frame}");
+            assert_eq!(source.lens_count, 1, "frame {frame}");
+            assert_eq!(
+                source.lens_center_size_shadow[0].xy(),
+                moved + HOLE_OFFSET,
+                "frame {frame}"
+            );
+            assert_eq!(source.source_count, 1, "frame {frame}");
+            assert_eq!(
+                source.sources[0].geom_a.xy(),
+                moved + HOLE_OFFSET,
+                "frame {frame}"
+            );
+        }
     }
 }
