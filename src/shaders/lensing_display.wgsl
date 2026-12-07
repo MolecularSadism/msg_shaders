@@ -15,9 +15,16 @@
 // scene capture: the source is the live, lit view target, so the lens warps the
 // final image at full screen resolution.
 //
-// Accretion discs are drawn last, over the warp and the horizons, by the same
-// `blackhole_functions::shade` the mesh material uses: a hole's deflector
-// bends only what lies behind it.
+// Accretion discs have their own entry point, `disc_fragment`, run as a
+// separate pass blended over the view right after the lens pass that owns
+// their holes, so a hole's deflector bends only what lies behind it. Keeping
+// `blackhole_functions::shade` out of `fragment` keeps the lens pass, which
+// runs over the whole screen, small.
+//
+// Built with BACKDROP, the pass runs partway through the 2D transparent pass
+// for the backdrop lenses: it bends by their `Lens` shapes directly
+// (`backdrop_sources`) instead of sampling the field, which holds only the
+// lenses drawn over the whole scene.
 // ============================================================================
 
 #import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput
@@ -58,6 +65,20 @@ struct DiscData {
 
 const MAX_DISCS: u32 = 4u;
 
+// One shape-tagged deflection source. Must match `DeflectionSource` in
+// sources.rs; the backdrop pass reads `Lens` sources only.
+struct DeflectionSource {
+    // x = shape tag, y = strength, zw reserved.
+    tag_strength: vec4<f32>,
+    // Lens: (center.xy, size, unused).
+    geom_a: vec4<f32>,
+    // Lens: (inner_radius as a fraction of size, 0, 0, 0).
+    geom_b: vec4<f32>,
+};
+
+// Must match `MAX_BACKDROP_SOURCES` in extract.rs.
+const MAX_BACKDROP_SOURCES: u32 = 8u;
+
 // Must match `ColorQuantizeUniforms` field order in quantize_material.rs.
 struct QuantizationSettings {
     palette: array<vec4<f32>, 64>,
@@ -89,6 +110,15 @@ struct LensingDisplay {
     disc_count: u32,
     lenses: array<LensData, 64>,
     discs: array<DiscData, 4>,
+    // `Lens` sources the backdrop pass bends by; unused by the scene pass.
+    backdrop_sources: array<DeflectionSource, 8>,
+    backdrop_source_count: u32,
+    // Falloff exponent shared by every `Lens` source.
+    lens_falloff: f32,
+    // Multiplier on the field's injected force, applied to the backdrop bend.
+    force_scale: f32,
+    // The render target's size in physical pixels.
+    target_size: vec2<f32>,
 };
 
 @group(0) @binding(0) var scene_tex: texture_2d<f32>;
@@ -186,11 +216,44 @@ fn scene_at(sample_uv: vec2<f32>) -> vec3<f32> {
     return mix(color, u.edge_fallback_color.rgb, blend);
 }
 
-// Lit scene at a world position: deflect by the field, project the deflected
-// world position back to screen, sample the view target.
+// Radial outward deflection of one `Lens` source: `lens_force` in
+// lensing_field_inject.wgsl, the force the field injects for the same source.
+fn lens_force(world: vec2<f32>, source: DeflectionSource) -> vec2<f32> {
+    let center = source.geom_a.xy;
+    let size   = max(source.geom_a.z, 1e-4);
+    let inner  = clamp(source.geom_b.x, 1e-4, 0.99);
+    let delta  = world - center;
+    let dist   = length(delta);
+    let r      = dist / size;
+    if r >= 1.0 || r < inner {
+        return vec2<f32>(0.0);
+    }
+    let k       = max(u.lens_falloff, 1e-3);
+    let at_rim  = pow(inner, k);
+    let profile = (pow(inner / r, k) - at_rim) / max(1.0 - at_rim, 1e-5);
+    return (delta / max(dist, 1e-5)) * source.tag_strength.y * source.geom_a.z * profile;
+}
+
+// World-space deflection at a world position.
+fn deflection(world: vec2<f32>) -> vec2<f32> {
+#ifdef BACKDROP
+    // The field's steady state for a static source with no decay: the injected
+    // force scaled as the inject pass scales it.
+    var total = vec2<f32>(0.0);
+    let count = min(u.backdrop_source_count, MAX_BACKDROP_SOURCES);
+    for (var i = 0u; i < count; i = i + 1u) {
+        total += lens_force(world, u.backdrop_sources[i]);
+    }
+    return total * u.force_scale;
+#else
+    return textureSample(velocity_field_tex, velocity_field_sampler, canvas_uv(world)).rg;
+#endif
+}
+
+// Lit scene at a world position: deflect, project the deflected world position
+// back to screen, sample the view target.
 fn lensed_scene(world: vec2<f32>) -> vec3<f32> {
-    let deflect = textureSample(velocity_field_tex, velocity_field_sampler, canvas_uv(world)).rg;
-    let sample_uv = uv_from_world(world - deflect);
+    let sample_uv = uv_from_world(world - deflection(world));
     return scene_at(sample_uv);
 }
 
@@ -273,7 +336,7 @@ struct ScreenCell {
 // cell covers exactly the same square block of them, at any sub-pixel anchor
 // position and any camera or hole rotation.
 fn screen_cell(frag_px: vec2<f32>, anchor: vec2<f32>) -> ScreenCell {
-    let target_size = vec2<f32>(textureDimensions(scene_tex));
+    let target_size = u.target_size;
     let n = u.art_pixel_scale;
     let anchor_px = round(uv_from_world(anchor) * target_size);
     let index = floor((frag_px - anchor_px) / n);
@@ -320,13 +383,14 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     // so the hole keeps smooth sub-pixel movement while its edge reads as blocks.
     let cell = u.art_pixel_scale * px::world_units_per_pixel(world);
 
-    // An opaque hole drawn over the warp hides it: no scene read at all.
-    let front = discs_at(world, in.position.xy);
-    if front.a >= 1.0 {
-        return vec4<f32>(front.rgb, 1.0);
-    }
-    let behind = warped(world, in.position.xy, cell);
-    return vec4<f32>(front.rgb + behind.rgb * (1.0 - front.a), 1.0);
+    return vec4<f32>(warped(world, in.position.xy, cell).rgb, 1.0);
+}
+
+// The accretion discs, premultiplied, for blending over the lensed view. The
+// pass is scissored to the discs' screen bounds.
+@fragment
+fn disc_fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
+    return discs_at(world_from_uv(in.uv), in.position.xy);
 }
 
 // The lensed scene with every lens's photon ring and event horizon on top.

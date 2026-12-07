@@ -191,6 +191,18 @@ impl Default for LensData {
     }
 }
 
+impl LensData {
+    /// This lens with its shadow colour snapped into the ring palette, so the
+    /// event-horizon interior writes a constant colour in the display shader
+    /// rather than running the per-pixel palette match across a hole grown to
+    /// full coverage.
+    pub fn snapped_to(mut self, quantization: &crate::ColorQuantizeUniforms) -> Self {
+        let snapped = quantization.nearest_palette_color(self.black_color.truncate());
+        self.black_color = snapped.extend(self.black_color.w);
+        self
+    }
+}
+
 /// Maximum number of [`AccretionDisc`](crate::AccretionDisc)s the lensing
 /// display pass draws. Kept in sync with the `array<DiscData, …>`
 /// size in `lensing_display.wgsl`.

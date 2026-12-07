@@ -18,9 +18,10 @@
 
 use bevy::prelude::*;
 use bevy::render::render_resource::ShaderType;
+use bevy::transform::helper::TransformHelper;
 
-use crate::LensingHoleCamera;
-use crate::lensing_field::extract::LensingFieldExtractSource;
+use crate::lensing_field::extract::{LensingFieldExtractSource, MAX_BACKDROP_SOURCES};
+use crate::{BackdropLens, LensingHoleCamera};
 
 /// Strength magnitude below which a deflection source is skipped during the
 /// gather. A resting `PulseValue`-driven deflector sits at zero between
@@ -311,12 +312,18 @@ fn aabb_overlaps(a: Rect, b: Rect) -> bool {
 /// inject `sources` array — `drive_lensing` only builds the visual disc/ring.
 ///
 /// Reuses the [`LensingHoleCamera`] to derive the canvas square it AABB-culls
-/// against. Components are transformed into world space by their
-/// `GlobalTransform`; messages arrive already in world space. Over-cap sources
+/// against. Components are transformed into world space by this frame's
+/// transforms (see [`LensingGatherSystems`](crate::LensingGatherSystems));
+/// messages arrive already in world space. Over-cap sources
 /// are dropped with a `warn!` (see [`LensingFieldExtractSource::set_sources`]).
+///
+/// A deflector on a [`BackdropLens`] stays out of the field: its `Lens` shape
+/// goes to the backdrop set, which the backdrop pass bends by directly, and its
+/// Z raises that set's cut.
 pub fn pack_deflection_sources(
-    q_camera: Query<(&Projection, &GlobalTransform), With<LensingHoleCamera>>,
-    q_deflectors: Query<(&LightDeflector, &GlobalTransform)>,
+    q_camera: Query<(Entity, &Projection), With<LensingHoleCamera>>,
+    q_deflectors: Query<(Entity, &LightDeflector, Has<BackdropLens>)>,
+    transforms: TransformHelper,
     mut requests: MessageReader<LightDeflectionRequest>,
     field_source: Option<ResMut<LensingFieldExtractSource>>,
 ) {
@@ -324,9 +331,17 @@ pub fn pack_deflection_sources(
         requests.clear();
         return;
     };
-    let Ok((Projection::Orthographic(ortho), camera_gt)) = q_camera.single() else {
+    let Ok((camera, Projection::Orthographic(ortho))) = q_camera.single() else {
         requests.clear();
         return;
+    };
+    let camera_gt = match transforms.compute_global_transform(camera) {
+        Ok(gt) => gt,
+        Err(err) => {
+            error!("lensing camera {camera}: {err}");
+            requests.clear();
+            return;
+        }
     };
 
     let canvas_center = camera_gt.translation().truncate();
@@ -334,15 +349,41 @@ pub fn pack_deflection_sources(
     let canvas = Rect::from_center_half_size(canvas_center, canvas_extent * 0.5);
 
     let mut sources: Vec<DeflectionSource> = Vec::new();
-    for (deflector, gt) in &q_deflectors {
+    let mut backdrop: Vec<DeflectionSource> = Vec::new();
+    for (entity, deflector, behind) in &q_deflectors {
         if deflector.strength.abs() < MIN_DEFLECTION_STRENGTH {
             continue;
         }
-        let shape = deflector.shape.transformed_by(gt);
-        if aabb_overlaps(shape.world_aabb(), canvas) {
+        let gt = match transforms.compute_global_transform(entity) {
+            Ok(gt) => gt,
+            Err(err) => {
+                error!("light deflector {entity}: {err}");
+                continue;
+            }
+        };
+        let shape = deflector.shape.transformed_by(&gt);
+        if !aabb_overlaps(shape.world_aabb(), canvas) {
+            continue;
+        }
+        if !behind {
             sources.push(shape.pack(deflector.strength));
+        } else if matches!(shape, DeflectionShape::Lens { .. }) {
+            backdrop.push(shape.pack(deflector.strength));
+            source.backdrop.include_z(gt.translation().z);
+        } else {
+            warn_once!(
+                "a BackdropLens bends only by a Lens shape; its other deflectors are skipped"
+            );
         }
     }
+    if backdrop.len() > MAX_BACKDROP_SOURCES {
+        warn!(
+            "backdrop deflection sources full ({MAX_BACKDROP_SOURCES}); dropped {} source(s)",
+            backdrop.len() - MAX_BACKDROP_SOURCES
+        );
+        backdrop.truncate(MAX_BACKDROP_SOURCES);
+    }
+    source.backdrop.sources = backdrop;
     for req in requests.read() {
         if req.strength.abs() < MIN_DEFLECTION_STRENGTH {
             continue;

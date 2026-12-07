@@ -395,6 +395,22 @@ fn shade(
     let cos_inc = cos(inc);
     let sin_inc = sin(inc);
 
+    // Early-exit outside everything drawn below: the direct disc lies in the
+    // band its inclination squashes it to, the lensed arc below the shadow
+    // reaches out to `lensed_reach`, and the horizon, photon ring and the
+    // other lensed images lie within `near_reach`. At a steep inclination
+    // most of the disc's circle is none of these.
+    let in_band = abs(y) <= disk_outer * max(abs(cos_inc), 0.001);
+    let near_reach = max(
+        max(shadow_r * material.axial_outer_ratio, shadow_r * 2.2),
+        max(shadow_r * 1.2, shadow_r * 1.01 + material.photon_ring_width * 3.0),
+    );
+    let lensed_y = clamp(abs(y) / (shadow_r * 2.2), 0.0, 1.0);
+    let lensed_reach = mix(shadow_r * 2.2, disk_outer, exp(-lensed_y * lensed_y * 6.0));
+    if !in_band && screen_r > max(near_reach, lensed_reach) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+
     var final_color = vec3<f32>(0.0);
     var final_alpha = 0.0;
 

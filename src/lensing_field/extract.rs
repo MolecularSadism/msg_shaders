@@ -18,6 +18,40 @@ use crate::{
     },
 };
 
+/// Maximum number of [`BackdropLens`](crate::BackdropLens) deflection sources
+/// the backdrop pass bends by in one frame. Kept in sync with the
+/// `array<DeflectionSource, …>` size of `backdrop_sources` in
+/// `lensing_display.wgsl`.
+pub const MAX_BACKDROP_SOURCES: usize = 8;
+
+/// The lenses drawn behind the scene: every [`BackdropLens`](crate::BackdropLens)
+/// in view, gathered apart from the shared field.
+///
+/// The backdrop pass draws these between the 2D layers at or behind
+/// `cut_z` and the layers in front of it, bending its deflection from
+/// `sources` directly instead of through the simulated field, so nothing drawn
+/// in front of the cut is bent.
+#[derive(Clone, Default)]
+pub struct BackdropLensing {
+    /// World Z of the frontmost backdrop lens in view; `None` when none is in
+    /// view, which leaves the 2D pass whole.
+    pub cut_z: Option<f32>,
+    /// Photon ring and event-horizon visuals, the shadow colour pre-snapped to
+    /// the ring palette.
+    pub lenses: Vec<LensData>,
+    /// Accretion discs drawn over the backdrop warp.
+    pub discs: Vec<DiscData>,
+    /// `Lens`-shaped deflection sources, in world space.
+    pub sources: Vec<DeflectionSource>,
+}
+
+impl BackdropLensing {
+    /// Raises the cut to `z` if `z` lies in front of it.
+    pub fn include_z(&mut self, z: f32) {
+        self.cut_z = Some(self.cut_z.map_or(z, |cut| cut.max(z)));
+    }
+}
+
 /// Render-world snapshot of the field settings, source data, visual lens data,
 /// and texture handles, extracted once per frame from the main world.
 ///
@@ -65,6 +99,8 @@ pub struct ExtractedLensingField {
     pub discs: [DiscData; MAX_DISCS],
     /// Number of populated entries in `discs`.
     pub disc_count: u32,
+    /// Lenses drawn behind the scene, apart from the field.
+    pub backdrop: BackdropLensing,
 }
 
 impl Default for ExtractedLensingField {
@@ -93,6 +129,7 @@ impl Default for ExtractedLensingField {
             lens_count: 0,
             discs: [DiscData::default(); MAX_DISCS],
             disc_count: 0,
+            backdrop: BackdropLensing::default(),
         }
     }
 }
@@ -127,6 +164,10 @@ pub struct LensingFieldExtractSource {
     /// Accretion discs, filled by `drive_lensing`.
     pub discs: [DiscData; MAX_DISCS],
     pub disc_count: u32,
+    /// Lenses drawn behind the scene. Reset with its visuals by
+    /// `drive_lensing`, then given its deflection sources by
+    /// `pack_deflection_sources`.
+    pub backdrop: BackdropLensing,
 }
 
 impl Default for LensingFieldExtractSource {
@@ -149,6 +190,7 @@ impl Default for LensingFieldExtractSource {
             ring_quantization_lut: Handle::default(),
             discs: [DiscData::default(); MAX_DISCS],
             disc_count: 0,
+            backdrop: BackdropLensing::default(),
         }
     }
 }
@@ -210,6 +252,7 @@ fn rebuild_extracted_lensing_field(
         extracted.lens_count = 0;
         extracted.source_count = 0;
         extracted.disc_count = 0;
+        extracted.backdrop = BackdropLensing::default();
         return;
     };
 
@@ -237,6 +280,7 @@ fn rebuild_extracted_lensing_field(
         lens_count: source.lens_count,
         discs: source.discs,
         disc_count: source.disc_count,
+        backdrop: source.backdrop.clone(),
     };
 }
 
@@ -252,6 +296,7 @@ pub fn update_lensing_field_source(
     textures: Option<&LensingFieldTextures>,
     lenses: &[LensData],
     discs: &[DiscData],
+    backdrop: BackdropLensing,
     canvas_center: Vec2,
     canvas_extent: Vec2,
     ring_quantization: ColorQuantizeUniforms,
@@ -259,6 +304,7 @@ pub fn update_lensing_field_source(
 ) {
     source.settings = settings.clone();
     source.textures = textures.cloned();
+    source.backdrop = backdrop;
     source.lens_count = lenses.len().min(MAX_LENSES) as u32;
     source.canvas_center_extent = Vec4::new(
         canvas_center.x,
@@ -288,12 +334,7 @@ pub fn update_lensing_field_source(
         ring_colors[i] = lens.ring_colors;
         ring_pattern[i] = lens.ring_pattern;
         ring_edge[i] = lens.ring_edge;
-        // Pre-snap the solid shadow fill into the ring palette here, so the
-        // event-horizon interior writes a constant color in the display shader
-        // rather than running the per-pixel palette match across the whole
-        // screen when the hole grows to full coverage.
-        let snapped = ring_quantization.nearest_palette_color(lens.black_color.truncate());
-        black[i] = snapped.extend(lens.black_color.w);
+        black[i] = lens.snapped_to(&ring_quantization).black_color;
     }
     source.lens_center_size_shadow = css;
     source.lens_strength_ring = sr;
