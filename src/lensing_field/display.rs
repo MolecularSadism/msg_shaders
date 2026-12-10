@@ -1516,7 +1516,9 @@ mod tests {
             center_size_shadow: Vec4::new(0.0, 0.0, 20.0, 0.5),
             ..default()
         };
-        let layout = view.tile_layout(&[], &[hole]).expect("the hole is on screen");
+        let layout = view
+            .tile_layout(&[], &[hole])
+            .expect("the hole is on screen");
         let tile = tile_at(&layout, UVec2::new(320, 192)).expect("tile under the hole");
         assert_eq!(tile.sources.y, 0);
         assert_eq!(tile.lenses.y, 1);
