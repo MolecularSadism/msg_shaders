@@ -1,30 +1,26 @@
 // ============================================================================
-// LENSING DISPLAY - Full-screen gravitational-lensing post-process
+// LENSING DISPLAY - Gravitational-lensing pass over the tiles lenses reach
 // ============================================================================
-// Distorts the lit scene already rendered into the view target. For each screen
-// pixel it reconstructs the world position, samples the GPU-simulated deflection
-// field at that world position, projects the deflected world position back to
-// screen space, and reads the lit scene there. The photon ring and event-horizon
-// disc are drawn per-lens on top, in world space.
+// Distorts the lit scene already rendered into the view target. The CPU bins
+// every deflection source and hole into fixed-size screen tiles; only tiles
+// something reaches are drawn (`tile_vertex` / `tile_fragment`). Per pixel the
+// shader reconstructs the world position, sums the deflection of the sources
+// listed for its tile, projects the deflected world position back to screen
+// space, and reads the lit scene there from a copy of the view. The photon ring
+// and event-horizon disc of the holes listed for the tile are drawn on top, in
+// world space.
 //
 // The photon ring / shadow edge is the only region that pays for world-pixel
 // snapping and palette quantization: a fragment outside the ring band returns
 // the smoothly-sampled lit scene and never runs the snap or the palette match.
 //
-// Unlike the canvas-strategy material, nothing is sampled from an offscreen
-// scene capture: the source is the live, lit view target, so the lens warps the
-// final image at full screen resolution.
-//
 // Accretion discs have their own entry point, `disc_fragment`, run as a
 // separate pass blended over the view right after the lens pass that owns
-// their holes, so a hole's deflector bends only what lies behind it. Keeping
-// `blackhole_functions::shade` out of `fragment` keeps the lens pass, which
-// runs over the whole screen, small.
+// their holes, so a hole's deflector bends only what lies behind it.
 //
-// Built with BACKDROP, the pass runs partway through the 2D transparent pass
-// for the backdrop lenses: it bends by their `Lens` shapes directly
-// (`backdrop_sources`) instead of sampling the field, which holds only the
-// lenses drawn over the whole scene.
+// Built with BACKDROP, `fragment` runs over the whole screen partway through
+// the 2D transparent pass for the backdrop lenses, bending by their `Lens`
+// shapes (`backdrop_sources`).
 // ============================================================================
 
 #import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput
@@ -92,8 +88,6 @@ struct QuantizationSettings {
 struct LensingDisplay {
     clip_from_world: mat4x4<f32>,
     world_from_clip: mat4x4<f32>,
-    // xy = canvas world-space center, zw = canvas world-space extent.
-    canvas_center_extent: vec4<f32>,
     // xy = viewport origin / target size, zw = viewport size / target size.
     // (0, 0, 1, 1) when no viewport is set (full-target render).
     viewport_rect: vec4<f32>,
@@ -115,31 +109,38 @@ struct LensingDisplay {
     backdrop_source_count: u32,
     // Falloff exponent shared by every `Lens` source.
     lens_falloff: f32,
-    // Multiplier on the field's injected force, applied to the backdrop bend.
+    // Multiplier on every source's deflection.
     force_scale: f32,
     // The render target's size in physical pixels.
     target_size: vec2<f32>,
+    // Every deflection source in view; the scene pass bends by these.
+    sources: array<DeflectionSource, 64>,
+    source_count: u32,
+    // Scene pass: the full-target UV rect copied into `scene_tex`, xy = min,
+    // zw = max. Samples are clamped into it.
+    copy_rect: vec4<f32>,
 };
 
 @group(0) @binding(0) var scene_tex: texture_2d<f32>;
 @group(0) @binding(1) var scene_sampler: sampler;
-@group(0) @binding(2) var velocity_field_tex: texture_2d<f32>;
-@group(0) @binding(3) var velocity_field_sampler: sampler;
 @group(0) @binding(4) var<uniform> u: LensingDisplay;
+
+#ifndef BACKDROP
+// One drawn tile of the scene pass: its top-left corner in target pixels and
+// the slices of `tile_indices` listing the sources and lenses that reach it.
+struct CanvasTile {
+    origin: vec2<u32>,
+    sources: vec2<u32>,
+    lenses: vec2<u32>,
+};
+
+@group(0) @binding(6) var<storage, read> tiles: array<CanvasTile>;
+@group(0) @binding(7) var<storage, read> tile_indices: array<u32>;
+#endif
 // Palette lookup table: nearest palette color baked over the linear-RGB cube,
 // point-loaded (no sampler) in place of the per-pixel Oklab palette loop.
 // Unused when `quantization.palette_size == 0`.
 @group(0) @binding(5) var palette_lut: texture_3d<f32>;
-
-// Map a world position to the field's canvas UV. The canvas is a square,
-// world-axis-aligned region centered on `canvas_center_extent.xy`; V is flipped
-// because world +y is up while texture V points down.
-fn canvas_uv(world: vec2<f32>) -> vec2<f32> {
-    let center = u.canvas_center_extent.xy;
-    let extent = max(u.canvas_center_extent.zw, vec2<f32>(1e-5, 1e-5));
-    let uv = (world - center) / extent + vec2<f32>(0.5);
-    return vec2<f32>(uv.x, 1.0 - uv.y);
-}
 
 // Reconstruct the world-space position of a screen pixel from its full-target UV.
 //
@@ -194,7 +195,11 @@ fn scene_at(sample_uv: vec2<f32>) -> vec3<f32> {
 
     // Inside the rendered region: straight read, no edge handling.
     if over.x <= 0.0 && over.y <= 0.0 {
+#ifndef BACKDROP
+        return textureSampleLevel(scene_tex, scene_sampler, clamp(sample_uv, u.copy_rect.xy, u.copy_rect.zw), 0.0).rgb;
+#else
         return textureSampleLevel(scene_tex, scene_sampler, sample_uv, 0.0).rgb;
+#endif
     }
 
     // Mirror the off-screen sample back across the edge(s) it crossed. When
@@ -204,7 +209,11 @@ fn scene_at(sample_uv: vec2<f32>) -> vec3<f32> {
         reflect_coord(sample_uv.x, lo.x, hi.x),
         reflect_coord(sample_uv.y, lo.y, hi.y),
     );
+#ifndef BACKDROP
+    let src_uv = clamp(mix(sample_uv, mirrored, u.edge_mirror.z), u.copy_rect.xy, u.copy_rect.zw);
+#else
     let src_uv = mix(sample_uv, mirrored, u.edge_mirror.z);
+#endif
     let color = textureSampleLevel(scene_tex, scene_sampler, src_uv, 0.0).rgb;
 
     // Beyond the mirrored guard band, ramp toward the fallback color. `t` is 1.0
@@ -216,8 +225,12 @@ fn scene_at(sample_uv: vec2<f32>) -> vec3<f32> {
     return mix(color, u.edge_fallback_color.rgb, blend);
 }
 
-// Radial outward deflection of one `Lens` source: `lens_force` in
-// lensing_field_inject.wgsl, the force the field injects for the same source.
+// Radial outward deflection of one `Lens` source, falling from its peak at the
+// inner radius to zero at the reach:
+//
+//   profile(r) = ((inner/r)^k - inner^k) / (1 - inner^k)
+//
+// with `k` the shared `lens_falloff`. Nothing bends inside the inner radius.
 fn lens_force(world: vec2<f32>, source: DeflectionSource) -> vec2<f32> {
     let center = source.geom_a.xy;
     let size   = max(source.geom_a.z, 1e-4);
@@ -234,20 +247,104 @@ fn lens_force(world: vec2<f32>, source: DeflectionSource) -> vec2<f32> {
     return (delta / max(dist, 1e-5)) * source.tag_strength.y * source.geom_a.z * profile;
 }
 
+const TAU: f32 = 6.283185307179586;
+
+// Must match `RING_EDGE_FADE` in sources.rs.
+const RING_EDGE_FADE: f32 = 0.45;
+
+// Outward push inside an annular sector, easing to zero across the outer
+// `RING_EDGE_FADE` of the band (and of the sweep, for a sector).
+fn ring_force(world: vec2<f32>, source: DeflectionSource) -> vec2<f32> {
+    let center = source.geom_a.xy;
+    let inner  = source.geom_a.z;
+    let thick  = source.geom_a.w;
+    let arc    = source.geom_b.y;
+    let delta  = world - center;
+    let dist   = length(delta);
+    if dist < inner || dist > inner + thick {
+        return vec2<f32>(0.0);
+    }
+    let ang = atan2(delta.y, delta.x);
+    let from_start = fract((ang - source.geom_b.x) / TAU + 1.0) * TAU;
+    if from_start > arc {
+        return vec2<f32>(0.0);
+    }
+    let across = (dist - inner) / max(thick, 1e-5);
+    var fade = smoothstep(0.0, RING_EDGE_FADE, 1.0 - across);
+    if inner > 0.0 {
+        fade = fade * smoothstep(0.0, RING_EDGE_FADE, across);
+    }
+    if arc < TAU {
+        let ends = max(RING_EDGE_FADE * arc, 1e-5);
+        fade = fade
+            * smoothstep(0.0, ends, from_start)
+            * smoothstep(0.0, ends, arc - from_start);
+    }
+    return (delta / max(dist, 1e-5)) * source.tag_strength.y * fade;
+}
+
+// Uniform directional push inside a band.
+fn line_force(world: vec2<f32>, source: DeflectionSource) -> vec2<f32> {
+    let center   = source.geom_a.xy;
+    let half_len = source.geom_a.z;
+    let thick    = source.geom_a.w;
+    let rot      = source.geom_b.x;
+    let dir  = vec2<f32>(cos(rot), sin(rot));
+    let perp = vec2<f32>(-dir.y, dir.x);
+    let delta  = world - center;
+    let along  = dot(delta, dir);
+    let across = dot(delta, perp);
+    if abs(across) > half_len || abs(along) > thick * 0.5 {
+        return vec2<f32>(0.0);
+    }
+    return dir * source.tag_strength.y;
+}
+
+// Deflection of one source of any shape.
+fn source_force(world: vec2<f32>, source: DeflectionSource) -> vec2<f32> {
+    switch u32(source.tag_strength.x) {
+        case 0u: { return lens_force(world, source); }
+        case 1u: { return ring_force(world, source); }
+        case 2u: { return line_force(world, source); }
+        default: { return vec2<f32>(0.0); }
+    }
+}
+
+// The tile the current scene-pass fragment belongs to.
+var<private> current_tile: u32 = 0u;
+
+// Number of lenses the current fragment tests, and the `j`th of them.
+fn lens_list_len() -> u32 {
+#ifndef BACKDROP
+    return tiles[current_tile].lenses.y;
+#else
+    return min(u.count, MAX_LENSES);
+#endif
+}
+
+fn lens_list_at(j: u32) -> u32 {
+#ifndef BACKDROP
+    return tile_indices[tiles[current_tile].lenses.x + j];
+#else
+    return j;
+#endif
+}
+
 // World-space deflection at a world position.
 fn deflection(world: vec2<f32>) -> vec2<f32> {
-#ifdef BACKDROP
-    // The field's steady state for a static source with no decay: the injected
-    // force scaled as the inject pass scales it.
     var total = vec2<f32>(0.0);
+#ifdef BACKDROP
     let count = min(u.backdrop_source_count, MAX_BACKDROP_SOURCES);
     for (var i = 0u; i < count; i = i + 1u) {
         total += lens_force(world, u.backdrop_sources[i]);
     }
-    return total * u.force_scale;
 #else
-    return textureSample(velocity_field_tex, velocity_field_sampler, canvas_uv(world)).rg;
+    let slice = tiles[current_tile].sources;
+    for (var j = 0u; j < slice.y; j = j + 1u) {
+        total += source_force(world, u.sources[tile_indices[slice.x + j]]);
+    }
 #endif
+    return total * u.force_scale;
 }
 
 // Lit scene at a world position: deflect, project the deflected world position
@@ -407,8 +504,9 @@ fn warped(world: vec2<f32>, frag_px: vec2<f32>, cell: f32) -> vec4<f32> {
     var active_index = vec2<f32>(0.0);
     var active_weight = -1.0;
 
-    let count = min(u.count, MAX_LENSES);
-    for (var i = 0u; i < count; i = i + 1u) {
+    let count = lens_list_len();
+    for (var j = 0u; j < count; j = j + 1u) {
+        let i = lens_list_at(j);
         let lens = u.lenses[i];
         let center = lens.center_size_shadow.xy;
         let size = max(lens.center_size_shadow.z, 1e-4);
@@ -517,3 +615,47 @@ fn warped(world: vec2<f32>, frag_px: vec2<f32>, cell: f32) -> vec4<f32> {
     let quantized = maybe_quantize(scene, dither_pos);
     return mix(scene, quantized, ring_mask);
 }
+
+#ifndef BACKDROP
+struct TileVertexOutput {
+    @builtin(position) position: vec4<f32>,
+    // Full-target UV.
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) tile: u32,
+};
+
+// Side of a tile in target pixels. Must match `TILE_PX` in display.rs.
+const TILE_PX: f32 = 64.0;
+
+@vertex
+fn tile_vertex(
+    @builtin(vertex_index) vertex_index: u32,
+    @builtin(instance_index) instance_index: u32,
+) -> TileVertexOutput {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let origin = vec2<f32>(tiles[instance_index].origin);
+    let viewport_max = (u.viewport_rect.xy + u.viewport_rect.zw) * u.target_size;
+    let corner = min(origin + corners[vertex_index] * TILE_PX, viewport_max);
+    let uv = corner / u.target_size;
+    var out: TileVertexOutput;
+    out.position = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    out.uv = uv;
+    out.tile = instance_index;
+    return out;
+}
+
+@fragment
+fn tile_fragment(in: TileVertexOutput) -> @location(0) vec4<f32> {
+    current_tile = in.tile;
+    let world = world_from_uv(in.uv);
+    let cell = u.art_pixel_scale * px::world_units_per_pixel(world);
+    return vec4<f32>(warped(world, in.position.xy, cell).rgb, 1.0);
+}
+#endif

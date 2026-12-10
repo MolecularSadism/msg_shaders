@@ -1,51 +1,29 @@
-// Lensing-field flow simulation plugin.
+// Gravitational-lensing display.
 //
-// Runs a per-frame compute pipeline on the GPU that produces a 2-channel
-// velocity texture (the "vector map") sampled by the gravitational-lensing
-// fragment shader for its deflection offsets.
-//
-// Pipeline (per frame, 512×512 grid):
-//   1. inject — decay previous velocity, add per-cell Schwarzschild force
-//   2. advect — semi-Lagrangian self-advection
-//
-// Pressure projection is intentionally omitted: lens deflection is a gradient
-// field, and projecting it to be divergence-free cancels the radial signal.
+// Each frame the display pass bins every deflection source and black-hole
+// overlay into the screen tiles its reach touches, copies the part of the lit
+// view those tiles read, and draws the tiles back over the view: per pixel it
+// sums the deflection of the sources reaching that tile and draws the photon
+// ring and event horizon of the holes reaching it. Nothing outside the tiles is
+// drawn, and nothing runs while no source or hole is in view.
 
 pub(crate) mod display;
 pub(crate) mod extract;
-pub(crate) mod node;
-pub(crate) mod pipelines;
 pub mod sources;
-pub(crate) mod textures;
-
-pub use textures::LensingFieldTextures;
 
 use bevy::prelude::*;
 
-use crate::lensing_field::{
-    display::LensingDisplayPlugin, extract::LensingFieldExtractPlugin,
-    node::LensingFieldNodePlugin, pipelines::LensingFieldPipelinesPlugin,
-};
+use crate::lensing_field::{display::LensingDisplayPlugin, extract::LensingFieldExtractPlugin};
 
-/// Grid resolution of the velocity field (one axis). The grid is always
-/// square: the total texture size is `LENSING_FIELD_RES × LENSING_FIELD_RES`.
-pub const LENSING_FIELD_RES: u32 = 512;
-
-/// Runtime-tunable parameters for the lensing-field simulation.
+/// Runtime-tunable parameters for the lensing display.
 ///
 /// Insert this resource to override defaults. Changes take effect on the
-/// next frame; the GPU-side dispatch reads the extracted copy.
+/// next frame.
 #[derive(Resource, Clone, Reflect)]
 #[reflect(Resource)]
 pub struct LensingFieldSettings {
-    /// Multiplier on the Schwarzschild force injected each frame.
+    /// Multiplier on every source's deflection.
     pub force_scale: f32,
-    /// Per-frame velocity decay multiplier applied during inject.
-    /// `0.0` = no temporal accumulation (fresh field every frame).
-    /// `1.0` would accumulate without bound — keep well below.
-    pub decay: f32,
-    /// Semi-Lagrangian advection time step.
-    pub dt: f32,
     /// Falloff exponent shared by every `Lens` deflection source: how fast the
     /// bend decays from a lens's inner radius out to its reach.
     ///
@@ -74,8 +52,6 @@ impl Default for LensingFieldSettings {
     fn default() -> Self {
         Self {
             force_scale: 1.0,
-            decay: 0.0,
-            dt: 0.016,
             lens_falloff: 1.0,
             edge_mirror_px: 16.0,
             edge_fallback_color: Vec4::ZERO,
@@ -83,10 +59,9 @@ impl Default for LensingFieldSettings {
     }
 }
 
-/// Plugin that manages the GPU lensing-field simulation.
+/// Plugin that manages the lensing display.
 ///
-/// Add this alongside [`crate::LensingHolePlugin`]; it inserts the compute
-/// render-graph node and manages the velocity texture pair.
+/// Add this alongside [`crate::LensingHolePlugin`].
 pub struct LensingFieldPlugin;
 
 impl Plugin for LensingFieldPlugin {
@@ -96,18 +71,6 @@ impl Plugin for LensingFieldPlugin {
         app.register_type::<sources::LightDeflector>();
         app.register_type::<sources::DeflectionShape>();
         app.add_message::<sources::LightDeflectionRequest>();
-        app.add_plugins((
-            LensingFieldExtractPlugin,
-            LensingFieldNodePlugin,
-            LensingFieldPipelinesPlugin,
-            LensingDisplayPlugin,
-        ));
-
-        app.add_systems(Startup, allocate_field_textures);
+        app.add_plugins((LensingFieldExtractPlugin, LensingDisplayPlugin));
     }
-}
-
-fn allocate_field_textures(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
-    let tex = textures::allocate_lensing_textures(&mut images);
-    commands.insert_resource(tex);
 }

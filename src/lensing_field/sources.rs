@@ -1,8 +1,7 @@
-// Generic shaped deflection sources for the lensing velocity field.
+// Generic shaped deflection sources for the lensing display.
 //
-// The inject pass (`lensing_field_inject.wgsl`) loops over an array of
-// shape-tagged [`DeflectionSource`]s and sums each one's force into the
-// velocity field. A gravitational lens is one shape (`Lens`); expanding
+// The display pass (`lensing_display.wgsl`) sums, per pixel, the deflection of
+// every shape-tagged [`DeflectionSource`] reaching that pixel's tile. A gravitational lens is one shape (`Lens`); expanding
 // explosion rings and directional shoves are others (`Ring`, `Line`). Every
 // source contributes deflection only — the photon-ring / event-horizon disc is
 // drawn solely from the visual `LensData[]` array (see `lensing_display.wgsl`),
@@ -14,7 +13,7 @@
 // entity's `GlobalTransform` each frame), or a one-shot [`LightDeflectionRequest`]
 // message resolved to world space by the caller. [`pack_deflection_sources`]
 // gathers both, AABB-culls them against the lens canvas, and appends them to the
-// field's source array after the black-hole `Lens` sources.
+// source array after the black-hole `Lens` sources.
 
 use bevy::prelude::*;
 use bevy::render::render_resource::ShaderType;
@@ -29,7 +28,7 @@ use crate::{BackdropLens, LensingHoleCamera};
 /// source array (and lets the display pass idle when nothing is deflecting).
 const MIN_DEFLECTION_STRENGTH: f32 = 1e-4;
 
-/// Maximum number of deflection sources injected into the field in one frame.
+/// Maximum number of deflection sources drawn in one frame.
 ///
 /// The CPU gather appends sources up to this cap and `warn!`s on any drop, so a
 /// full array never silently reads as complete coverage. At 48 B/source this is
@@ -39,7 +38,7 @@ const MIN_DEFLECTION_STRENGTH: f32 = 1e-4;
 pub const MAX_DEFLECTION_SOURCES: usize = 64;
 
 /// Shape tag stored in `DeflectionSource::tag_strength.x`. Matches the `switch`
-/// cases in `lensing_field_inject.wgsl`.
+/// cases of `source_force` in `lensing_display.wgsl`.
 pub const TAG_LENS: f32 = 0.0;
 /// Shape tag for an annular-sector outward push. See [`DeflectionShape::Ring`].
 pub const TAG_RING: f32 = 1.0;
@@ -48,11 +47,11 @@ pub const TAG_LINE: f32 = 2.0;
 
 /// Share of a [`DeflectionShape::Ring`]'s extent each of its edges eases
 /// across — a fraction of `thickness` radially and of `arc` angularly.
-/// Mirrors `RING_EDGE_FADE` in `lensing_field_inject.wgsl`; the two must stay
+/// Mirrors `RING_EDGE_FADE` in `lensing_display.wgsl`; the two must stay
 /// in step.
 pub const RING_EDGE_FADE: f32 = 0.45;
 
-/// One shape-tagged deflection source, packed for the inject shader's uniform
+/// One shape-tagged deflection source, packed for the display shader's uniform
 /// array. Three 16-byte rows (48 B); the shader reads `tag_strength.x` to
 /// dispatch on shape and unpacks the geometry rows per shape.
 #[derive(ShaderType, Clone, Copy, Default, Debug, PartialEq)]
@@ -76,7 +75,7 @@ pub struct DeflectionSource {
 ///
 /// Author the local shape on a [`LightDeflector`] component or in a
 /// [`LightDeflectionRequest`] message; [`DeflectionShape::pack`] lays it out for
-/// the inject shader.
+/// the display shader.
 #[derive(Component, Reflect, Clone, Copy, Debug, PartialEq)]
 #[reflect(Component)]
 pub enum DeflectionShape {
@@ -136,7 +135,7 @@ pub enum DeflectionShape {
 }
 
 impl DeflectionShape {
-    /// Lays this shape out into a [`DeflectionSource`] for the inject shader,
+    /// Lays this shape out into a [`DeflectionSource`] for the display shader,
     /// stamping the shape tag and `strength`.
     pub fn pack(&self, strength: f32) -> DeflectionSource {
         match *self {
@@ -252,7 +251,7 @@ impl DeflectionShape {
 
 /// Persistent deflection source carried by an entity. A system transforms the
 /// local [`shape`](Self::shape) by the entity's `GlobalTransform` each frame,
-/// AABB-culls it, and injects it into the field — so the source follows the
+/// AABB-culls it, and adds it to the frame's sources — so the source follows the
 /// entity, and despawning the entity removes the source next frame. Animate an
 /// expanding ring by mutating the shape's radius each frame from gameplay.
 #[derive(Component, Reflect, Clone, Debug, Deref, DerefMut)]
@@ -260,7 +259,7 @@ impl DeflectionShape {
 pub struct LightDeflector {
     /// Shape authored in the entity's local space.
     pub shape: DeflectionShape,
-    /// Force magnitude passed to the shape's inject branch — for a `Lens` the
+    /// Deflection magnitude of the shape — for a `Lens` the
     /// peak deflection as a fraction of its `size`, for `Ring` / `Line` the
     /// world-space push. Dereferencing a `LightDeflector` yields this scalar, so
     /// a `PulseValue<LightDeflector>` can drive it directly.
@@ -297,7 +296,7 @@ impl LightDeflector {
 pub struct LightDeflectionRequest {
     /// Shape in world space.
     pub shape: DeflectionShape,
-    /// Force magnitude passed to the shape's inject branch.
+    /// Deflection magnitude of the shape.
     pub strength: f32,
 }
 
@@ -306,10 +305,10 @@ fn aabb_overlaps(a: Rect, b: Rect) -> bool {
     a.min.x <= b.max.x && a.max.x >= b.min.x && a.min.y <= b.max.y && a.max.y >= b.min.y
 }
 
-/// Gathers every deflection source into the field's source array each frame:
+/// Gathers every deflection source into the frame's source array:
 /// [`LightDeflector`] components (black-hole lenses, shock waves, …) and
 /// one-shot [`LightDeflectionRequest`] messages. This is the single owner of the
-/// inject `sources` array — `drive_lensing` only builds the visual disc/ring.
+/// `sources` array — `drive_lensing` only builds the visual disc/ring.
 ///
 /// Reuses the [`LensingHoleCamera`] to derive the canvas square it AABB-culls
 /// against. Components are transformed into world space by this frame's
@@ -317,7 +316,7 @@ fn aabb_overlaps(a: Rect, b: Rect) -> bool {
 /// messages arrive already in world space. Over-cap sources
 /// are dropped with a `warn!` (see [`LensingFieldExtractSource::set_sources`]).
 ///
-/// A deflector on a [`BackdropLens`] stays out of the field: its `Lens` shape
+/// A deflector on a [`BackdropLens`] stays out of the scene sources: its `Lens` shape
 /// goes to the backdrop set, which the backdrop pass bends by directly, and its
 /// Z raises that set's cut.
 pub fn pack_deflection_sources(
@@ -408,7 +407,7 @@ mod tests {
         x - x.floor()
     }
 
-    /// Rust port of `lens_force` in `lensing_field_inject.wgsl`, reading the
+    /// Rust port of `lens_force` in `lensing_display.wgsl`, reading the
     /// packed geometry rows / strength. `falloff` is the shared exponent the
     /// shader takes from its uniform.
     fn lens_force_ref(

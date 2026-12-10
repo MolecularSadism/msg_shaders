@@ -8,8 +8,8 @@
 //! 1080p frame, drawn as a `BlackHoleOverlay` with a `Lens` deflector:
 //!
 //! - `none`: the lensing plugin and camera with no hole (floor).
-//! - `scene_lens` / `scene_disc`: the hole bends the whole scene through the simulated field,
-//!   without and with its accretion disc.
+//! - `scene_lens` / `scene_disc`: the hole bends the scene on the tiles it reaches, without and
+//!   with its accretion disc.
 //! - `backdrop_lens` / `backdrop_disc`: the same hole as a `BackdropLens`, bent by formula partway
 //!   through the 2D pass.
 //!

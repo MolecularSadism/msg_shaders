@@ -275,10 +275,7 @@ impl Plugin for MaterialsPlugin {
             if !app.is_plugin_added::<Material2dPlugin<BlackHoleMaterial>>() {
                 app.add_plugins(Material2dPlugin::<BlackHoleMaterial>::default());
             }
-            // Compute shaders for the lensing-field flow simulation.
-            embedded_asset!(app, "shaders/lensing_field_inject.wgsl");
-            embedded_asset!(app, "shaders/lensing_field_advect.wgsl");
-            // Full-screen lensing display post-process.
+            // Lensing display pass.
             embedded_asset!(app, "shaders/lensing_display.wgsl");
         }
     }

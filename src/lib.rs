@@ -60,7 +60,7 @@ use bevy::render::extract_component::ExtractComponent;
 use bevy::transform::helper::TransformHelper;
 #[cfg(feature = "render_2d")]
 pub use lensing_field::{
-    LENSING_FIELD_RES, LensingFieldPlugin, LensingFieldSettings, LensingFieldTextures,
+    LensingFieldPlugin, LensingFieldSettings,
     display::LensingDisplaySystems,
     sources::{
         DeflectionShape, DeflectionSource, LightDeflectionRequest, LightDeflector,
@@ -113,9 +113,9 @@ pub mod prelude {
     };
     #[cfg(feature = "render_2d")]
     pub use super::{
-        DeflectionShape, DeflectionSource, LENSING_FIELD_RES, LensingFieldPlugin,
-        LensingFieldSettings, LightDeflectionRequest, LightDeflector, MAX_DEFLECTION_SOURCES,
-        PixelPlanet, PixelPlanetPlugin, PlanetLight, PlanetOrientation, PlanetPalette, PlanetSpec,
+        DeflectionShape, DeflectionSource, LensingFieldPlugin, LensingFieldSettings,
+        LightDeflectionRequest, LightDeflector, MAX_DEFLECTION_SOURCES, PixelPlanet,
+        PixelPlanetPlugin, PlanetLight, PlanetOrientation, PlanetPalette, PlanetSpec,
         PlanetSpinSystems, PlanetType, RING_EDGE_FADE,
     };
 }
@@ -955,7 +955,6 @@ fn drive_lensing(
     )>,
     transforms: TransformHelper,
     time: Res<Time>,
-    field_textures: Option<Res<lensing_field::LensingFieldTextures>>,
     field_settings: Option<Res<lensing_field::LensingFieldSettings>>,
     mut field_source: Option<ResMut<lensing_field::extract::LensingFieldExtractSource>>,
     mut images: ResMut<Assets<Image>>,
@@ -1060,7 +1059,6 @@ fn drive_lensing(
             field_settings
                 .as_deref()
                 .unwrap_or(&lensing_field::LensingFieldSettings::default()),
-            field_textures.as_deref(),
             &scene_lenses,
             &scene_discs,
             lensing_field::extract::BackdropLensing {
@@ -1072,8 +1070,6 @@ fn drive_lensing(
                 discs: backdrop_discs,
                 sources: Vec::new(),
             },
-            canvas_center,
-            canvas_extent,
             quant,
             lut_handle,
         );
@@ -1258,7 +1254,6 @@ mod lensing_gather_tests {
             app.update();
             let moved = STEP * frame as f32;
             let source = app.world().resource::<LensingFieldExtractSource>();
-            assert_eq!(source.canvas_center_extent.xy(), moved, "frame {frame}");
             assert_eq!(source.lens_count, 1, "frame {frame}");
             assert_eq!(
                 source.lens_center_size_shadow[0].xy(),
