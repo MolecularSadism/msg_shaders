@@ -1,9 +1,8 @@
-//! Static validation of the lensing-field compute shaders.
+//! Static validation of the crate's shaders, offline (no GPU required).
 //!
-//! Both compute shaders are pure WGSL — no Bevy `#import` preprocessor
-//! directives — so naga can parse and validate them offline. This catches
-//! struct-layout, shape-`switch`, and type errors (the kind that would
-//! otherwise only surface as a pipeline-compile error at runtime) without a GPU.
+//! Catches struct-layout, shape-`switch` and type errors, and import
+//! resolution errors, which would otherwise surface only as a pipeline error
+//! at runtime.
 
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
@@ -15,20 +14,68 @@ fn validate(label: &str, src: &str) {
         .unwrap_or_else(|e| panic!("{label}: WGSL validation error: {e:?}"));
 }
 
-#[test]
-fn lensing_field_inject_is_valid_wgsl() {
-    validate(
-        "lensing_field_inject",
-        include_str!("../src/shaders/lensing_field_inject.wgsl"),
-    );
-}
+/// Bevy's fullscreen vertex output, which the display shader imports.
+const FULLSCREEN_STUB: &str = "
+#define_import_path bevy_core_pipeline::fullscreen_vertex_shader
+struct FullscreenVertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+";
 
+/// The display shader composes with its real imports, and validates, in both of
+/// its builds: the tile pass (no defs) and the backdrop pass (`BACKDROP`).
+/// Composing also catches a local name that shadows an import alias, which
+/// leaves every pipeline built from the shader waiting on a missing import.
 #[test]
-fn lensing_field_advect_is_valid_wgsl() {
-    validate(
-        "lensing_field_advect",
-        include_str!("../src/shaders/lensing_field_advect.wgsl"),
-    );
+fn lensing_display_composes_in_every_build() {
+    use naga_oil::compose::{
+        ComposableModuleDescriptor, Composer, NagaModuleDescriptor, ShaderDefValue,
+    };
+
+    for defs in [&[][..], &["BACKDROP"][..]] {
+        let mut composer = Composer::default().with_capabilities(Capabilities::all());
+        for (path, source) in [
+            ("fullscreen.wgsl", FULLSCREEN_STUB),
+            (
+                "color_quantize_functions.wgsl",
+                include_str!("../src/shaders/color_quantize_functions.wgsl"),
+            ),
+            (
+                "pixelate_functions.wgsl",
+                include_str!("../src/shaders/pixelate_functions.wgsl"),
+            ),
+            (
+                "blackhole_functions.wgsl",
+                include_str!("../src/shaders/blackhole_functions.wgsl"),
+            ),
+        ] {
+            if let Err(e) = composer.add_composable_module(ComposableModuleDescriptor {
+                source,
+                file_path: path,
+                ..Default::default()
+            }) {
+                panic!("{path}: {}", e.emit_to_string(&composer));
+            }
+        }
+        let shader_defs = defs
+            .iter()
+            .map(|def| (def.to_string(), ShaderDefValue::Bool(true)))
+            .collect();
+        let source = include_str!("../src/shaders/lensing_display.wgsl");
+        let module = match composer.make_naga_module(NagaModuleDescriptor {
+            source,
+            file_path: "lensing_display.wgsl",
+            shader_defs,
+            ..Default::default()
+        }) {
+            Ok(module) => module,
+            Err(e) => panic!("lensing_display {defs:?}: {}", e.emit_to_string(&composer)),
+        };
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("lensing_display {defs:?}: validation error: {e:?}"));
+    }
 }
 
 #[test]

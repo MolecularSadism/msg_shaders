@@ -13,7 +13,7 @@ track the game's needs.
 | Effect | Plugin | What it does |
 |--------|--------|--------------|
 | Black hole | `BlackHolePlugin` | Schwarzschild black-hole material on a quad: accretion disc, photon ring, Doppler beaming, relativistic lensing. Based on [Eric Bruneton's black_hole_shader](https://github.com/ebruneton/black_hole_shader). |
-| Gravitational lensing | `LensingHolePlugin` | Screen-space warp of the camera's view, driven by a GPU-simulated deflection field. Generic `LightDeflector` sources (lens / ring / line); optional `BlackHoleOverlay` photon-ring + event-horizon discs, with an optional multi-color streaked `PhotonRingPattern` ring and an optional `AccretionDisc`. The overlay is drawn after the warp, so a hole's deflector bends only what lies behind it. |
+| Gravitational lensing | `LensingHolePlugin` | Warp of the camera's lit view, drawn only on the screen tiles a lens or hole reaches, with each source's deflection evaluated per pixel. Generic `LightDeflector` sources (lens / ring / line); optional `BlackHoleOverlay` photon-ring + event-horizon discs, with an optional multi-color streaked `PhotonRingPattern` ring and an optional `AccretionDisc`. The overlay is drawn after the warp, so a hole's deflector bends only what lies behind it. |
 | Color quantization | `ColorQuantizationPlugin` | Nearest-palette quantization in Oklab space with Bayer dithering — a material plus a WGSL function library other shaders can `#import`. |
 | Pixelation | `PixelationPlugin` | World-anchored pixelation — material plus WGSL function library. |
 | Nebula + starfield | `NebulaPlugin` | A stack of procedural nebula cloud layers (each its own noise, three-stop color ramp, and parallax) composited over a base color, plus a stack of twinkling star layers. Snapped to the art-pixel grid and reduced to a palette with dithering; stars pulse (winking fully dark) and shift color over time. Reuses the quantization and pixelation modules. |
@@ -62,7 +62,7 @@ fn setup(mut commands: Commands) {
 // App: .add_plugins((DefaultPlugins, LensingHolePlugin)).add_systems(Startup, setup)
 ```
 
-Tune the field via the `LensingFieldSettings` resource (force scale, falloff,
+Tune the lensing via the `LensingFieldSettings` resource (force scale, falloff,
 off-screen edge handling).
 
 To draw the hole itself, add a `BlackHoleOverlay` to the same entity. Its
