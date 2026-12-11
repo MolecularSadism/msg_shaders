@@ -721,11 +721,11 @@ impl LensDraw<'_> {
         let bind_group = ctx.render_device().create_bind_group(
             "lensing_backdrop_bind_group",
             &layout,
-            &BindGroupEntries::sequential((
-                post_process.source,
-                &pipeline.scene_sampler,
-                uniform_binding,
-                &lut.texture_view,
+            &BindGroupEntries::with_indices((
+                (0, post_process.source),
+                (1, &pipeline.scene_sampler),
+                (DISPLAY_UNIFORM_BINDING, uniform_binding),
+                (PALETTE_LUT_BINDING, &lut.texture_view),
             )),
         );
 
