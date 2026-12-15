@@ -32,7 +32,8 @@
 struct LensData {
     // xy = world center, z = halo radius (`size`), w = shadow_radius.
     center_size_shadow: vec4<f32>,
-    // x = lensing_strength, y = photon_ring_width, z = photon_ring_intensity.
+    // x = pixel grid (0 screen, 1 hole), y = photon_ring_width,
+    // z = photon_ring_intensity, w = z-rotation (radians).
     strength_ring: vec4<f32>,
     photon_ring_color: vec4<f32>,
     black_color: vec4<f32>,
@@ -60,7 +61,7 @@ struct DiscData {
     // the hole draws nothing.
     center_rotation_bound: vec4<f32>,
     // xy = world units per centered-UV unit along the hole's local axes; a
-    // negative component mirrors that axis.
+    // negative component mirrors that axis. z = pixel grid (0 screen, 1 hole).
     axis_scale: vec4<f32>,
 };
 
@@ -446,14 +447,15 @@ fn ring_color(
 // moves its band boundaries by its own offset of up to half `ring_edge.y`
 // bands either way, so neighbouring colors mix and the outer edge frays; the
 // innermost band never opens a gap at the horizon. The offset is keyed to the
-// cell on the hole-anchored grid, so it rides with the hole, and a hole that
-// changes size shifts its cells across the boundaries.
-fn rim_band(i: u32, rim: f32, cell_index: vec2<f32>) -> i32 {
+// art pixel of the hole's own frame holding the cell center (`snapped`, turned
+// back by `angle`), so the pattern rides and turns with the hole on either
+// grid, and a hole that changes size shifts its cells across the boundaries.
+fn rim_band(i: u32, rim: f32, snapped: vec2<f32>, angle: f32, cell: f32) -> i32 {
     let lens = u.lenses[i];
     let count = i32(lens.ring_pattern.x);
     let width = max(lens.ring_edge.z, 1e-5);
-    let index = vec2<i32>(cell_index);
-    let beat = hash_u32(shimmer_beat(i, cell_index));
+    let index = vec2<i32>(floor(px::rotate2d(snapped, -angle) / max(cell, 1e-6)));
+    let beat = hash_u32(shimmer_beat(i, vec2<f32>(index)));
     let noise = hash3_01(index.x, index.y, u32(lens.ring_pattern.w) ^ 0x27d4eb2du ^ beat) - 0.5;
     let band = i32(floor(rim / width * f32(count) + noise * lens.ring_edge.y));
     if band >= count {
@@ -489,10 +491,37 @@ fn screen_cell(frag_px: vec2<f32>, anchor: vec2<f32>) -> ScreenCell {
     return ScreenCell(index, offset);
 }
 
+// The art-pixel cell holding `world` on a grid of `cell`-sized squares turned by
+// `angle` and anchored on `anchor`: the hole's own pixels, which rotate with it.
+// The cells cannot line up with screen pixels, so each screen pixel takes the
+// cell its center falls in, as a rotated sprite does.
+fn hole_cell(world: vec2<f32>, anchor: vec2<f32>, angle: f32, cell: f32) -> ScreenCell {
+    let local = px::rotate2d(world - anchor, -angle);
+    let index = floor(local / cell);
+    let offset = px::rotate2d((index + vec2<f32>(0.5)) * cell, angle);
+    return ScreenCell(index, offset);
+}
+
+// The cell holding the fragment on the grid `mode` selects: the screen's (0) or
+// the hole's own, turned by `angle` (1).
+fn grid_cell(
+    mode: f32,
+    world: vec2<f32>,
+    frag_px: vec2<f32>,
+    anchor: vec2<f32>,
+    angle: f32,
+    cell: f32,
+) -> ScreenCell {
+    if mode > 0.5 {
+        return hole_cell(world, anchor, angle, cell);
+    }
+    return screen_cell(frag_px, anchor);
+}
+
 // The accretion discs covering `world`, composited in order,
-// premultiplied. Each is snapped to the screen's art-pixel grid anchored on its
-// center, as a mesh on the pixel canvas would be.
-fn discs_at(world: vec2<f32>, frag_px: vec2<f32>) -> vec4<f32> {
+// premultiplied. Each is snapped to its art-pixel grid anchored on its center,
+// as a mesh on the pixel canvas would be.
+fn discs_at(world: vec2<f32>, frag_px: vec2<f32>, cell: f32) -> vec4<f32> {
     var out = vec4<f32>(0.0);
     let quantize = bh::QuantizeParams(
         u.quantization.palette_size,
@@ -507,7 +536,14 @@ fn discs_at(world: vec2<f32>, frag_px: vec2<f32>) -> vec4<f32> {
         if length(centered) > disc.center_rotation_bound.w {
             continue;
         }
-        let screen = screen_cell(frag_px, disc.center_rotation_bound.xy);
+        let screen = grid_cell(
+            disc.axis_scale.z,
+            world,
+            frag_px,
+            disc.center_rotation_bound.xy,
+            disc.center_rotation_bound.z,
+            cell,
+        );
         let snapped = screen.offset;
         let local = px::rotate2d(snapped, -disc.center_rotation_bound.z) / disc.axis_scale.xy;
         // The material's quad UV: V points down, `centered = (uv - 0.5) * outer_scale`.
@@ -535,7 +571,9 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
 // pass is scissored to the discs' screen bounds.
 @fragment
 fn disc_fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
-    return discs_at(world_from_uv(in.uv), in.position.xy);
+    let world = world_from_uv(in.uv);
+    let cell = u.art_pixel_scale * px::world_units_per_pixel(world);
+    return discs_at(world, in.position.xy, cell);
 }
 
 // The lensed scene with every lens's photon ring and event horizon on top.
@@ -567,13 +605,12 @@ fn warped(world: vec2<f32>, frag_px: vec2<f32>, cell: f32) -> vec4<f32> {
             continue;
         }
 
-        // Snap to the screen's art-pixel grid anchored on the hole's center —
-        // the grid the accretion disc uses — so the horizon, ring and disc share
-        // one set of pixel blocks. Neither the hole's nor the camera's rotation
-        // turns the grid; the hole's only turns the ring pattern (`ring_color`).
-        // A whole art-pixel cell shares one snapped offset, so the horizon disc
+        // Snap to the hole's art-pixel grid anchored on its center — the grid
+        // its accretion disc uses — so the horizon, ring and disc share one set
+        // of pixel blocks: the screen's, or the hole's own turned with it. A
+        // whole art-pixel cell shares one snapped offset, so the horizon disc
         // and ring band step in pixel blocks, not smooth circles.
-        let screen = screen_cell(frag_px, center);
+        let screen = grid_cell(lens.strength_ring.x, world, frag_px, center, angle, cell);
         let snapped = screen.offset;
         let r = length(snapped) / size; // ring band, measured from the cell center
 
@@ -604,7 +641,7 @@ fn warped(world: vec2<f32>, frag_px: vec2<f32>, cell: f32) -> vec4<f32> {
             // Banded rim: measured in art pixels from the shadow edge, not
             // from the glow, so it keeps its pixel width at every hole size.
             if !in_horizon {
-                let band = rim_band(i, (length(snapped) - shadow_world) / cell, screen.index);
+                let band = rim_band(i, (length(snapped) - shadow_world) / cell, snapped, angle, cell);
                 if band >= 0 {
                     over_alpha = 1.0;
                     over_color = lens.ring_colors[u32(band)].rgb;
