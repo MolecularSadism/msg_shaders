@@ -108,8 +108,9 @@ pub mod prelude {
         ColorQuantizeMaterial, ColorQuantizeUniforms, DitherPattern, HoleQuantization,
         LensingGatherSystems, LensingHoleCamera, LensingHolePlugin, MAX_NEBULA_LAYERS,
         MAX_PALETTE_COLORS, MAX_RING_COLORS, MAX_STAR_LAYERS, Nebula, NebulaLayer, NebulaMaterial,
-        NebulaPlugin, PhotonRingPattern, PixelateConfig, PixelateMaterial, PixelationPlugin,
-        QuantizationConfig, QuantizePixelateMaterial, RingEdge, StarLayer, lens_capture_extent,
+        NebulaPlugin, PhotonRingPattern, PixelGrid, PixelateConfig, PixelateMaterial,
+        PixelationPlugin, QuantizationConfig, QuantizePixelateMaterial, RingEdge, StarLayer,
+        lens_capture_extent,
     };
     #[cfg(feature = "render_2d")]
     pub use super::{
@@ -519,7 +520,9 @@ fn disc_data(
             rotation.to_euler(EulerRot::ZYX).0,
             outer * hole.size,
         ),
-        axis_scale: (mirror * hole.size).extend(0.0).extend(0.0),
+        axis_scale: (mirror * hole.size)
+            .extend(hole.pixel_grid.mode())
+            .extend(0.0),
     }
 }
 
@@ -680,6 +683,32 @@ pub struct BlackHoleOverlay {
     /// the rest of the overlay it is drawn after the warp, so a
     /// [`LightDeflector`] on the hole bends only what lies behind it.
     pub disc: Option<AccretionDisc>,
+    /// The art-pixel grid the horizon, ring and disc snap to.
+    pub pixel_grid: PixelGrid,
+}
+
+/// The art-pixel grid a [`BlackHoleOverlay`] snaps to. Its ring pattern turns
+/// with the hole on either grid.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Reflect)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PixelGrid {
+    /// Square blocks of screen pixels anchored on the hole's center: the
+    /// pixels stay upright whatever the hole's or the camera's rotation.
+    #[default]
+    Screen,
+    /// The hole's own art pixels, turned with its z-rotation, each screen
+    /// pixel taking the art pixel its center falls in.
+    Hole,
+}
+
+impl PixelGrid {
+    /// The shader's grid mode.
+    fn mode(self) -> f32 {
+        match self {
+            Self::Screen => 0.0,
+            Self::Hole => 1.0,
+        }
+    }
 }
 
 impl Default for BlackHoleOverlay {
@@ -696,6 +725,7 @@ impl Default for BlackHoleOverlay {
             canvas_center: Vec2::ZERO,
             canvas_extent: Vec2::ONE,
             disc: None,
+            pixel_grid: PixelGrid::Screen,
         }
     }
 }
@@ -902,8 +932,8 @@ impl LensGather {
         }
 
         let center = gt.translation().truncate();
-        // Z-rotation of the hole entity, used by the shader to turn the photon
-        // ring pattern with the hole; the pixel grid stays screen-aligned.
+        // Z-rotation of the hole entity: turns the photon ring pattern, and
+        // the pixel grid when it is the hole's own.
         let rotation = gt.rotation().to_euler(EulerRot::ZYX).0;
         let (ring_colors, ring_pattern, ring_edge) = hole.photon_ring_pattern.as_ref().map_or(
             ([Vec4::ZERO; MAX_RING_COLORS], Vec4::ZERO, Vec4::ZERO),
@@ -916,10 +946,10 @@ impl LensGather {
             influence,
             LensData {
                 center_size_shadow: Vec4::new(center.x, center.y, hole.size, hole.shadow_radius),
-                // `strength_ring.x` (deflection) is unused by the display shader;
-                // the deflection comes from the entity's `LightDeflector`.
+                // The deflection comes from the entity's `LightDeflector`, not
+                // from this row.
                 strength_ring: Vec4::new(
-                    0.0,
+                    hole.pixel_grid.mode(),
                     hole.photon_ring_width,
                     hole.photon_ring_intensity,
                     rotation,
@@ -1223,6 +1253,24 @@ mod lensing_gather_tests {
 
     #[derive(Component)]
     struct Mover;
+
+    #[test]
+    fn pixel_grid_reaches_lens_and_disc() {
+        for grid in [PixelGrid::Screen, PixelGrid::Hole] {
+            let hole = BlackHoleOverlay {
+                size: 1.0,
+                disc: Some(AccretionDisc::default()),
+                pixel_grid: grid,
+                ..default()
+            };
+            let mut gather = LensGather::default();
+            gather.push(&hole, &GlobalTransform::default(), 0.0);
+            let (lenses, discs) = gather.finish();
+            assert_eq!(lenses[0].strength_ring.x, grid.mode());
+            assert_eq!(discs[0].axis_scale.z, grid.mode());
+        }
+        assert_ne!(PixelGrid::Screen.mode(), PixelGrid::Hole.mode());
+    }
 
     fn move_before_gather(mut q_movers: Query<&mut Transform, With<Mover>>) {
         for mut transform in &mut q_movers {

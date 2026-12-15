@@ -161,9 +161,9 @@ pub struct LensData {
     /// `xy` = world center, `z` = halo radius (`size`), `w` = `shadow_radius`
     /// (event-horizon radius as a fraction of the halo).
     pub center_size_shadow: Vec4,
-    /// `x` = lensing strength, `y` = photon ring width, `z` = photon ring
-    /// intensity, `w` = hole z-rotation (radians), used to rotate the pixel-snap
-    /// grid into the hole's own frame.
+    /// `x` = pixel grid (0 screen, 1 the hole's own), `y` = photon ring width,
+    /// `z` = photon ring intensity, `w` = hole z-rotation (radians), which turns
+    /// the ring pattern and the hole's own pixel grid.
     pub strength_ring: Vec4,
     pub photon_ring_color: Vec4,
     pub black_color: Vec4,
@@ -217,7 +217,8 @@ pub struct DiscData {
     /// which the hole draws nothing.
     pub center_rotation_bound: Vec4,
     /// `xy` = world units per centered-UV unit along the hole's local axes; a
-    /// negative component mirrors that axis. `zw` unused.
+    /// negative component mirrors that axis. `z` = pixel grid (0 screen, 1 the
+    /// hole's own), `w` unused.
     pub axis_scale: Vec4,
 }
 
@@ -226,7 +227,7 @@ impl Default for DiscData {
         Self {
             params: BlackHoleUniforms::default(),
             center_rotation_bound: Vec4::ZERO,
-            axis_scale: Vec4::ONE,
+            axis_scale: Vec4::new(1.0, 1.0, 0.0, 0.0),
         }
     }
 }
