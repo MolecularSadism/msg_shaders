@@ -42,7 +42,8 @@ struct LensData {
     // art pixels, z = scatter fraction, w = seed.
     ring_pattern: vec4<f32>,
     // x = edge mode (0 dither, 1 cutoff, 2 gradient, 3 additive, 4 bands),
-    // y = dither pattern, z = cutoff threshold. Read only when
+    // y = dither pattern (dither) or jitter in bands (bands), z = cutoff
+    // threshold (cutoff) or rim width in art pixels (bands). Read only when
     // `ring_pattern.x > 0`.
     ring_edge: vec4<f32>,
 };
@@ -421,17 +422,25 @@ fn ring_color(
     return u.lenses[i].ring_colors[index].rgb;
 }
 
-// Banded photon-ring color of lens `i` at glow position `ring_t` (1 at the
-// shadow edge, falling linearly outward). The span from the shadow edge to
-// where the glow drops below `threshold` splits into one equal-width band per
-// ring color, the first color innermost. Must match the glow curve in `warped`.
-fn band_color(i: u32, ring_t: f32, threshold: f32) -> vec3<f32> {
+// Band of lens `i`'s banded rim (`RingEdge::Bands`) at a cell `rim` art pixels
+// out from the shadow edge, or -1 past the rim. The rim is `ring_edge.z` art
+// pixels wide, one equal band per ring color, the first innermost. Each cell
+// moves its band boundaries by its own offset of up to half `ring_edge.y`
+// bands either way, so neighbouring colors mix and the outer edge frays; the
+// innermost band never opens a gap at the horizon. The offset is keyed to the
+// cell on the hole-anchored grid, so it rides with the hole, and a hole that
+// changes size shifts its cells across the boundaries.
+fn rim_band(i: u32, rim: f32, cell_index: vec2<f32>) -> i32 {
     let lens = u.lenses[i];
-    let count = u32(lens.ring_pattern.x);
-    let reach = sqrt(sqrt(clamp(threshold / max(lens.strength_ring.z, 1e-5), 0.0, 1.0)));
-    let along = (1.0 - ring_t) / max(1.0 - reach, 1e-5);
-    let index = min(u32(max(along, 0.0) * f32(count)), count - 1u);
-    return lens.ring_colors[index].rgb;
+    let count = i32(lens.ring_pattern.x);
+    let width = max(lens.ring_edge.z, 1e-5);
+    let index = vec2<i32>(cell_index);
+    let noise = hash3_01(index.x, index.y, u32(lens.ring_pattern.w) ^ 0x27d4eb2du) - 0.5;
+    let band = i32(floor(rim / width * f32(count) + noise * lens.ring_edge.y));
+    if band >= count {
+        return -1;
+    }
+    return max(band, 0);
 }
 
 // One art-pixel cell of the screen grid: its index and its center in world space.
@@ -560,28 +569,30 @@ fn warped(world: vec2<f32>, frag_px: vec2<f32>, cell: f32) -> vec4<f32> {
             horizon_color = lens.black_color.rgb;
         }
 
-        // PHOTON RING: Gaussian glow just outside rs via mul-chain. `band_color`
-        // inverts this curve.
+        // PHOTON RING: Gaussian glow just outside rs via mul-chain.
         let ring_t = clamp(1.0 - (r - rs) / (lens.strength_ring.y * 6.0), 0.0, 1.0);
         let ring_t2 = ring_t * ring_t;
         let ring_i = ring_t2 * ring_t2 * lens.strength_ring.z;
         let mode = u32(lens.ring_edge.x);
         let patterned = lens.ring_pattern.x > 0.0;
-        if ring_i > 0.0 {
+        if patterned && mode == 4u {
+            // Banded rim: measured in art pixels from the shadow edge, not
+            // from the glow, so it keeps its pixel width at every hole size.
+            if !in_horizon {
+                let band = rim_band(i, (length(snapped) - shadow_world) / cell, screen.index);
+                if band >= 0 {
+                    over_alpha = 1.0;
+                    over_color = lens.ring_colors[u32(band)].rgb;
+                }
+            }
+        } else if ring_i > 0.0 {
+            let color = ring_color(i, snapped, screen.index, angle, rs * size, cell);
             if !patterned || mode == 3u {
-                let color = ring_color(i, snapped, screen.index, angle, rs * size, cell);
                 ring_accum += color * ring_i;
                 ring_strength = max(ring_strength, ring_i);
             } else {
                 let coverage = min(ring_i, 1.0);
                 var alpha = coverage;
-                var color = vec3<f32>(0.0);
-                if mode == 4u {
-                    alpha = select(0.0, 1.0, coverage >= lens.ring_edge.z);
-                    color = band_color(i, ring_t, lens.ring_edge.z);
-                } else {
-                    color = ring_color(i, snapped, screen.index, angle, rs * size, cell);
-                }
                 if mode == 0u {
                     let threshold = cq::get_dither_threshold_raw(screen.index, u32(lens.ring_edge.y));
                     alpha = select(0.0, 1.0, coverage > threshold);

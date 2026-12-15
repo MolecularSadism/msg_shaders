@@ -811,11 +811,20 @@ pub enum RingEdge {
     Gradient,
     /// Added onto the scene, scaled by the glow's strength.
     Additive,
-    /// Opaque where the coverage reaches this threshold, like [`Self::Cutoff`],
-    /// with the colors drawn as solid concentric bands in place of streaks:
-    /// the span from the event horizon out to the threshold splits into one
-    /// equal-width band per color, the first innermost.
-    Bands(f32),
+    /// An opaque rim of solid concentric bands in place of the glow and its
+    /// streaks: `width` art pixels from the event horizon outward, one equal
+    /// band per color, the first innermost. Each art pixel moves its band
+    /// boundaries by its own random offset of up to half `jitter` bands either
+    /// way, so neighbouring colors mix and the outer edge frays (`0.0` draws
+    /// crisp bands). The offsets ride with the hole; a hole that changes size
+    /// moves its pixels across them. The overlay's `size` must reach past the
+    /// horizon by the whole rim.
+    Bands {
+        /// Rim width in art pixels.
+        width: f32,
+        /// How far band boundaries wander, in bands.
+        jitter: f32,
+    },
 }
 
 impl Default for RingEdge {
@@ -827,14 +836,14 @@ impl Default for RingEdge {
 impl RingEdge {
     /// Packs the edge for [`LensData::ring_edge`]: `x` = mode (`0` dither,
     /// `1` cutoff, `2` gradient, `3` additive, `4` bands), `y` = dither
-    /// pattern, `z` = cutoff threshold.
+    /// pattern or band jitter, `z` = cutoff threshold or rim width.
     pub fn pack(self) -> Vec4 {
         match self {
             Self::Dither(pattern) => Vec4::new(0.0, pattern.as_u32() as f32, 0.0, 0.0),
             Self::Cutoff(threshold) => Vec4::new(1.0, 0.0, threshold.clamp(0.0, 1.0), 0.0),
             Self::Gradient => Vec4::new(2.0, 0.0, 0.0, 0.0),
             Self::Additive => Vec4::new(3.0, 0.0, 0.0, 0.0),
-            Self::Bands(threshold) => Vec4::new(4.0, 0.0, threshold.clamp(0.0, 1.0), 0.0),
+            Self::Bands { width, jitter } => Vec4::new(4.0, jitter.max(0.0), width.max(0.0), 0.0),
         }
     }
 }
@@ -1128,8 +1137,19 @@ mod photon_ring_pattern_tests {
     }
 
     #[test]
-    fn bands_edge_clamps_its_threshold() {
-        assert_eq!(RingEdge::Bands(-0.5).pack(), Vec4::new(4.0, 0.0, 0.0, 0.0));
+    fn bands_edge_packs_jitter_and_width_floored_at_zero() {
+        let packed = RingEdge::Bands {
+            width: 2.0,
+            jitter: 0.5,
+        }
+        .pack();
+        assert_eq!(packed, Vec4::new(4.0, 0.5, 2.0, 0.0));
+        let negative = RingEdge::Bands {
+            width: -1.0,
+            jitter: -1.0,
+        }
+        .pack();
+        assert_eq!(negative, Vec4::new(4.0, 0.0, 0.0, 0.0));
     }
 
     #[test]
