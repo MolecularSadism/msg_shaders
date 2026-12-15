@@ -46,6 +46,9 @@ struct LensData {
     // threshold (cutoff) or rim width in art pixels (bands). Read only when
     // `ring_pattern.x > 0`.
     ring_edge: vec4<f32>,
+    // x = animation clock in seconds, y = shimmer rate (changes per second per
+    // cell, 0 = still), z = drift along the ring in art pixels per second.
+    ring_motion: vec4<f32>,
 };
 
 const MAX_LENSES: u32 = 64u;
@@ -394,6 +397,19 @@ fn hash3_01(a: i32, b: i32, c: u32) -> f32 {
 // of `ring_pattern.y` cells along each row, measured from the hole's rotated
 // axis so the pattern turns with the hole; a streak shares one color, and a
 // `ring_pattern.z` fraction of cells picks its own.
+// Shimmer beat of lens `i`'s cell `cell_index`: advances `ring_motion.y` times
+// a second, each cell on its own phase, so a cell's random choices change at
+// most that often and never in step with its neighbours. `0` while still.
+fn shimmer_beat(i: u32, cell_index: vec2<f32>) -> u32 {
+    let motion = u.lenses[i].ring_motion;
+    if motion.y <= 0.0 {
+        return 0u;
+    }
+    let index = vec2<i32>(cell_index);
+    let phase = hash3_01(index.x, index.y, u32(u.lenses[i].ring_pattern.w) ^ 0x165667b1u);
+    return u32(floor(motion.x * motion.y + phase));
+}
+
 fn ring_color(
     i: u32,
     snapped: vec2<f32>,
@@ -411,12 +427,14 @@ fn ring_color(
     let unit = max(cell, 1e-6);
     let dist = length(snapped);
     let row = i32(floor((dist - edge) / unit));
-    let arc = (atan2(snapped.y, snapped.x) - angle) * dist / unit;
+    let motion = u.lenses[i].ring_motion;
+    let arc = (atan2(snapped.y, snapped.x) - angle) * dist / unit + motion.x * motion.z;
     let streak = i32(floor(arc / pattern.y));
     var pick = hash3_01(row, streak, seed);
     let scatter = vec2<i32>(cell_index);
-    if hash3_01(scatter.x, scatter.y, seed ^ 0x9e3779b9u) < pattern.z {
-        pick = hash3_01(scatter.x, scatter.y, seed ^ 0x85ebca6bu);
+    let beat = hash_u32(shimmer_beat(i, cell_index));
+    if hash3_01(scatter.x, scatter.y, seed ^ 0x9e3779b9u ^ beat) < pattern.z {
+        pick = hash3_01(scatter.x, scatter.y, seed ^ 0x85ebca6bu ^ beat);
     }
     let index = min(u32(pick * f32(count)), count - 1u);
     return u.lenses[i].ring_colors[index].rgb;
@@ -435,7 +453,8 @@ fn rim_band(i: u32, rim: f32, cell_index: vec2<f32>) -> i32 {
     let count = i32(lens.ring_pattern.x);
     let width = max(lens.ring_edge.z, 1e-5);
     let index = vec2<i32>(cell_index);
-    let noise = hash3_01(index.x, index.y, u32(lens.ring_pattern.w) ^ 0x27d4eb2du) - 0.5;
+    let beat = hash_u32(shimmer_beat(i, cell_index));
+    let noise = hash3_01(index.x, index.y, u32(lens.ring_pattern.w) ^ 0x27d4eb2du ^ beat) - 0.5;
     let band = i32(floor(rim / width * f32(count) + noise * lens.ring_edge.y));
     if band >= count {
         return -1;
@@ -600,7 +619,14 @@ fn warped(world: vec2<f32>, frag_px: vec2<f32>, cell: f32) -> vec4<f32> {
                 let coverage = min(ring_i, 1.0);
                 var alpha = coverage;
                 if mode == 0u {
-                    let threshold = cq::get_dither_threshold_raw(screen.index, u32(lens.ring_edge.y));
+                    var threshold = cq::get_dither_threshold_raw(screen.index, u32(lens.ring_edge.y));
+                    if lens.ring_motion.y > 0.0 {
+                        // Shimmering: the cell's threshold moves each beat, so the
+                        // dithered edge twinkles at the shimmer rate.
+                        let index = vec2<i32>(screen.index);
+                        let beat = hash_u32(shimmer_beat(i, screen.index));
+                        threshold = fract(threshold + hash3_01(index.x, index.y, beat ^ 0x2545f491u));
+                    }
                     alpha = select(0.0, 1.0, coverage > threshold);
                 } else if mode == 1u {
                     alpha = select(0.0, 1.0, coverage >= lens.ring_edge.z);

@@ -152,7 +152,7 @@ impl Material2d for BlackHoleMaterial {
 /// Kept in sync with the `array<LensData, …>` size in `lensing_display.wgsl`.
 pub const MAX_LENSES: usize = 64;
 
-/// One lens packed for the combined-field shader. Eleven 16-byte rows (176 B).
+/// One lens packed for the combined-field shader. Twelve 16-byte rows (192 B).
 ///
 /// Components are packed into `vec4`s to keep a tight, alignment-friendly layout
 /// for the uniform array; the shader unpacks them by field index.
@@ -175,6 +175,9 @@ pub struct LensData {
     pub ring_pattern: Vec4,
     /// [`RingEdge`](crate::RingEdge) packed by `RingEdge::pack`.
     pub ring_edge: Vec4,
+    /// Ring animation packed by
+    /// [`PhotonRingPattern::motion`](crate::PhotonRingPattern::motion).
+    pub ring_motion: Vec4,
 }
 
 impl Default for LensData {
@@ -187,6 +190,7 @@ impl Default for LensData {
             ring_colors: [Vec4::ZERO; MAX_RING_COLORS],
             ring_pattern: Vec4::ZERO,
             ring_edge: Vec4::ZERO,
+            ring_motion: Vec4::ZERO,
         }
     }
 }

@@ -782,6 +782,14 @@ pub struct PhotonRingPattern {
     pub seed: u32,
     /// How the ring's outer bound turns into opaque cells.
     pub edge: RingEdge,
+    /// How often each cell re-rolls its random choices (scatter color, edge
+    /// dither, band jitter), in changes per second. Every cell runs on its own
+    /// phase, so the ring twinkles without any cell outpacing this rate.
+    /// `0.0` keeps the pattern still.
+    pub shimmer_hz: f32,
+    /// Speed the streaks travel along the ring, in art pixels per second.
+    /// Negative runs the other way.
+    pub drift: f32,
 }
 
 impl Default for PhotonRingPattern {
@@ -792,6 +800,8 @@ impl Default for PhotonRingPattern {
             scatter: 0.3,
             seed: 0,
             edge: RingEdge::default(),
+            shimmer_hz: 0.0,
+            drift: 0.0,
         }
     }
 }
@@ -865,7 +875,18 @@ impl PhotonRingPattern {
         );
         (colors, params, self.edge.pack())
     }
+
+    /// Packs the animation for [`LensData::ring_motion`] at `elapsed` seconds:
+    /// `(clock, shimmer rate, drift, 0)`. The clock wraps at
+    /// [`RING_CLOCK_PERIOD_SECS`] to stay precise in `f32`.
+    pub fn motion(&self, elapsed: f64) -> Vec4 {
+        let clock = elapsed.rem_euclid(RING_CLOCK_PERIOD_SECS) as f32;
+        Vec4::new(clock, self.shimmer_hz.max(0.0), self.drift, 0.0)
+    }
 }
+
+/// Period the photon-ring animation clock wraps at, in seconds.
+pub const RING_CLOCK_PERIOD_SECS: f64 = 3600.0;
 
 /// World-space side length of the square scene-capture canvas for a viewport of
 /// the given world size. The canvas is axis-aligned and must cover the viewport
@@ -909,6 +930,10 @@ impl LensGather {
             ([Vec4::ZERO; MAX_RING_COLORS], Vec4::ZERO, Vec4::ZERO),
             PhotonRingPattern::pack,
         );
+        let ring_motion = hole
+            .photon_ring_pattern
+            .as_ref()
+            .map_or(Vec4::ZERO, |pattern| pattern.motion(elapsed));
 
         // Larger, brighter holes win a slot first when the cap is exceeded.
         let influence = hole.size * hole.photon_ring_intensity;
@@ -929,6 +954,7 @@ impl LensGather {
                 ring_colors,
                 ring_pattern,
                 ring_edge,
+                ring_motion,
             },
         ));
     }
@@ -1123,12 +1149,32 @@ mod photon_ring_pattern_tests {
             streak_length: 0.0,
             scatter: 2.0,
             seed: 7,
-            edge: RingEdge::default(),
+            ..default()
         };
         let (_, params, _) = pattern.pack();
         assert_eq!(params.y, 1.0);
         assert_eq!(params.z, 1.0);
         assert_eq!(params.w, 7.0);
+    }
+
+    #[test]
+    fn motion_wraps_its_clock_and_never_shimmers_backwards() {
+        let pattern = PhotonRingPattern {
+            shimmer_hz: -3.0,
+            drift: -2.0,
+            ..default()
+        };
+        let elapsed = RING_CLOCK_PERIOD_SECS + 1.5;
+        let motion = pattern.motion(elapsed);
+        assert_eq!(motion.x, 1.5);
+        assert_eq!(motion.y, 0.0);
+        assert_eq!(motion.z, pattern.drift);
+    }
+
+    #[test]
+    fn a_default_pattern_holds_still() {
+        let motion = PhotonRingPattern::default().motion(12.0);
+        assert_eq!((motion.y, motion.z), (0.0, 0.0));
     }
 
     #[test]
