@@ -766,8 +766,10 @@ pub const MAX_RING_COLORS: usize = 4;
 /// cells, so the ring reads as streaks; a `scatter` fraction of cells instead
 /// picks its own color, breaking the streaks into a checkered speckle. `edge`
 /// decides how the fading glow meets the scene. The pattern rides with the
-/// hole's rotation. Colors past [`MAX_RING_COLORS`] are dropped, and an empty
-/// list falls back to the overlay's additive `photon_ring_color` glow.
+/// hole's rotation. [`RingEdge::Bands`] lays the colors out as concentric
+/// bands instead, ignoring the streaks and scatter. Colors past
+/// [`MAX_RING_COLORS`] are dropped, and an empty list falls back to the
+/// overlay's additive `photon_ring_color` glow.
 #[derive(Debug, Clone, PartialEq, Reflect)]
 pub struct PhotonRingPattern {
     /// Ring colors (linear RGBA), each picked equally often.
@@ -809,6 +811,11 @@ pub enum RingEdge {
     Gradient,
     /// Added onto the scene, scaled by the glow's strength.
     Additive,
+    /// Opaque where the coverage reaches this threshold, like [`Self::Cutoff`],
+    /// with the colors drawn as solid concentric bands in place of streaks:
+    /// the span from the event horizon out to the threshold splits into one
+    /// equal-width band per color, the first innermost.
+    Bands(f32),
 }
 
 impl Default for RingEdge {
@@ -819,14 +826,15 @@ impl Default for RingEdge {
 
 impl RingEdge {
     /// Packs the edge for [`LensData::ring_edge`]: `x` = mode (`0` dither,
-    /// `1` cutoff, `2` gradient, `3` additive), `y` = dither pattern, `z` =
-    /// cutoff threshold.
+    /// `1` cutoff, `2` gradient, `3` additive, `4` bands), `y` = dither
+    /// pattern, `z` = cutoff threshold.
     pub fn pack(self) -> Vec4 {
         match self {
             Self::Dither(pattern) => Vec4::new(0.0, pattern.as_u32() as f32, 0.0, 0.0),
             Self::Cutoff(threshold) => Vec4::new(1.0, 0.0, threshold.clamp(0.0, 1.0), 0.0),
             Self::Gradient => Vec4::new(2.0, 0.0, 0.0, 0.0),
             Self::Additive => Vec4::new(3.0, 0.0, 0.0, 0.0),
+            Self::Bands(threshold) => Vec4::new(4.0, 0.0, threshold.clamp(0.0, 1.0), 0.0),
         }
     }
 }
@@ -1117,6 +1125,11 @@ mod photon_ring_pattern_tests {
     #[test]
     fn cutoff_edge_clamps_its_threshold() {
         assert_eq!(RingEdge::Cutoff(1.5).pack(), Vec4::new(1.0, 0.0, 1.0, 0.0));
+    }
+
+    #[test]
+    fn bands_edge_clamps_its_threshold() {
+        assert_eq!(RingEdge::Bands(-0.5).pack(), Vec4::new(4.0, 0.0, 0.0, 0.0));
     }
 
     #[test]
