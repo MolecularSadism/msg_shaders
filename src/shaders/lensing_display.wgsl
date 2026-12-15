@@ -443,10 +443,11 @@ fn rim_band(i: u32, rim: f32, cell_index: vec2<f32>) -> i32 {
     return max(band, 0);
 }
 
-// One art-pixel cell of the screen grid: its index and its center in world space.
+// One art-pixel cell of the screen grid: its index and its center's world-space
+// offset from the grid's anchor pixel.
 struct ScreenCell {
     index: vec2<f32>,
-    world: vec2<f32>,
+    offset: vec2<f32>,
 };
 
 // The art-pixel cell holding the fragment at `frag_px` (pixel-center
@@ -455,13 +456,18 @@ struct ScreenCell {
 // laid out in screen pixels, so every cell edge falls between pixels and every
 // cell covers exactly the same square block of them, at any sub-pixel anchor
 // position and any camera or hole rotation.
+//
+// The offset is measured from the anchor pixel, not from `anchor` itself, so it
+// depends only on the cell index: a hole drifting by less than a pixel shades
+// every cell the same, and its whole pattern steps one screen pixel at a time.
 fn screen_cell(frag_px: vec2<f32>, anchor: vec2<f32>) -> ScreenCell {
     let target_size = u.target_size;
     let n = u.art_pixel_scale;
     let anchor_px = round(uv_from_world(anchor) * target_size);
     let index = floor((frag_px - anchor_px) / n);
     let center_px = anchor_px + (index + vec2<f32>(0.5)) * n;
-    return ScreenCell(index, world_from_uv(center_px / target_size));
+    let offset = world_from_uv(center_px / target_size) - world_from_uv(anchor_px / target_size);
+    return ScreenCell(index, offset);
 }
 
 // The accretion discs covering `world`, composited in order,
@@ -483,7 +489,7 @@ fn discs_at(world: vec2<f32>, frag_px: vec2<f32>) -> vec4<f32> {
             continue;
         }
         let screen = screen_cell(frag_px, disc.center_rotation_bound.xy);
-        let snapped = screen.world - disc.center_rotation_bound.xy;
+        let snapped = screen.offset;
         let local = px::rotate2d(snapped, -disc.center_rotation_bound.z) / disc.axis_scale.xy;
         // The material's quad UV: V points down, `centered = (uv - 0.5) * outer_scale`.
         let src_uv = vec2<f32>(local.x, -local.y) / disc.params.outer_scale + vec2<f32>(0.5);
@@ -549,7 +555,7 @@ fn warped(world: vec2<f32>, frag_px: vec2<f32>, cell: f32) -> vec4<f32> {
         // A whole art-pixel cell shares one snapped offset, so the horizon disc
         // and ring band step in pixel blocks, not smooth circles.
         let screen = screen_cell(frag_px, center);
-        let snapped = screen.world - center;
+        let snapped = screen.offset;
         let r = length(snapped) / size; // ring band, measured from the cell center
 
         // EVENT HORIZON: solid black wherever a cell's *center* lies inside the
