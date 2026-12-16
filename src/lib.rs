@@ -108,8 +108,9 @@ pub mod prelude {
         ColorQuantizeMaterial, ColorQuantizeUniforms, DitherPattern, HoleQuantization,
         LensingGatherSystems, LensingHoleCamera, LensingHolePlugin, MAX_NEBULA_LAYERS,
         MAX_PALETTE_COLORS, MAX_RING_COLORS, MAX_STAR_LAYERS, Nebula, NebulaLayer, NebulaMaterial,
-        NebulaPlugin, PhotonRingPattern, PixelateConfig, PixelateMaterial, PixelationPlugin,
-        QuantizationConfig, QuantizePixelateMaterial, RingEdge, StarLayer, lens_capture_extent,
+        NebulaPlugin, PhotonRingPattern, PixelGrid, PixelateConfig, PixelateMaterial,
+        PixelationPlugin, QuantizationConfig, QuantizePixelateMaterial, RingEdge, StarLayer,
+        lens_capture_extent,
     };
     #[cfg(feature = "render_2d")]
     pub use super::{
@@ -519,7 +520,9 @@ fn disc_data(
             rotation.to_euler(EulerRot::ZYX).0,
             outer * hole.size,
         ),
-        axis_scale: (mirror * hole.size).extend(0.0).extend(0.0),
+        axis_scale: (mirror * hole.size)
+            .extend(hole.pixel_grid.mode())
+            .extend(0.0),
     }
 }
 
@@ -680,6 +683,32 @@ pub struct BlackHoleOverlay {
     /// the rest of the overlay it is drawn after the warp, so a
     /// [`LightDeflector`] on the hole bends only what lies behind it.
     pub disc: Option<AccretionDisc>,
+    /// The art-pixel grid the horizon, ring and disc snap to.
+    pub pixel_grid: PixelGrid,
+}
+
+/// The art-pixel grid a [`BlackHoleOverlay`] snaps to. Its ring pattern turns
+/// with the hole on either grid.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Reflect)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PixelGrid {
+    /// Square blocks of screen pixels anchored on the hole's center: the
+    /// pixels stay upright whatever the hole's or the camera's rotation.
+    #[default]
+    Screen,
+    /// The hole's own art pixels, turned with its z-rotation, each screen
+    /// pixel taking the art pixel its center falls in.
+    Hole,
+}
+
+impl PixelGrid {
+    /// The shader's grid mode.
+    fn mode(self) -> f32 {
+        match self {
+            Self::Screen => 0.0,
+            Self::Hole => 1.0,
+        }
+    }
 }
 
 impl Default for BlackHoleOverlay {
@@ -696,6 +725,7 @@ impl Default for BlackHoleOverlay {
             canvas_center: Vec2::ZERO,
             canvas_extent: Vec2::ONE,
             disc: None,
+            pixel_grid: PixelGrid::Screen,
         }
     }
 }
@@ -766,8 +796,10 @@ pub const MAX_RING_COLORS: usize = 4;
 /// cells, so the ring reads as streaks; a `scatter` fraction of cells instead
 /// picks its own color, breaking the streaks into a checkered speckle. `edge`
 /// decides how the fading glow meets the scene. The pattern rides with the
-/// hole's rotation. Colors past [`MAX_RING_COLORS`] are dropped, and an empty
-/// list falls back to the overlay's additive `photon_ring_color` glow.
+/// hole's rotation. [`RingEdge::Bands`] lays the colors out as concentric
+/// bands instead, ignoring the streaks and scatter. Colors past
+/// [`MAX_RING_COLORS`] are dropped, and an empty list falls back to the
+/// overlay's additive `photon_ring_color` glow.
 #[derive(Debug, Clone, PartialEq, Reflect)]
 pub struct PhotonRingPattern {
     /// Ring colors (linear RGBA), each picked equally often.
@@ -780,6 +812,14 @@ pub struct PhotonRingPattern {
     pub seed: u32,
     /// How the ring's outer bound turns into opaque cells.
     pub edge: RingEdge,
+    /// How often each cell re-rolls its random choices (scatter color, edge
+    /// dither, band jitter), in changes per second. Every cell runs on its own
+    /// phase, so the ring twinkles without any cell outpacing this rate.
+    /// `0.0` keeps the pattern still.
+    pub shimmer_hz: f32,
+    /// Speed the streaks travel along the ring, in art pixels per second.
+    /// Negative runs the other way.
+    pub drift: f32,
 }
 
 impl Default for PhotonRingPattern {
@@ -790,6 +830,8 @@ impl Default for PhotonRingPattern {
             scatter: 0.3,
             seed: 0,
             edge: RingEdge::default(),
+            shimmer_hz: 0.0,
+            drift: 0.0,
         }
     }
 }
@@ -809,6 +851,20 @@ pub enum RingEdge {
     Gradient,
     /// Added onto the scene, scaled by the glow's strength.
     Additive,
+    /// An opaque rim of solid concentric bands in place of the glow and its
+    /// streaks: `width` art pixels from the event horizon outward, one equal
+    /// band per color, the first innermost. Each art pixel moves its band
+    /// boundaries by its own random offset of up to half `jitter` bands either
+    /// way, so neighbouring colors mix and the outer edge frays (`0.0` draws
+    /// crisp bands). The offsets ride with the hole; a hole that changes size
+    /// moves its pixels across them. The overlay's `size` must reach past the
+    /// horizon by the whole rim.
+    Bands {
+        /// Rim width in art pixels.
+        width: f32,
+        /// How far band boundaries wander, in bands.
+        jitter: f32,
+    },
 }
 
 impl Default for RingEdge {
@@ -819,14 +875,15 @@ impl Default for RingEdge {
 
 impl RingEdge {
     /// Packs the edge for [`LensData::ring_edge`]: `x` = mode (`0` dither,
-    /// `1` cutoff, `2` gradient, `3` additive), `y` = dither pattern, `z` =
-    /// cutoff threshold.
+    /// `1` cutoff, `2` gradient, `3` additive, `4` bands), `y` = dither
+    /// pattern or band jitter, `z` = cutoff threshold or rim width.
     pub fn pack(self) -> Vec4 {
         match self {
             Self::Dither(pattern) => Vec4::new(0.0, pattern.as_u32() as f32, 0.0, 0.0),
             Self::Cutoff(threshold) => Vec4::new(1.0, 0.0, threshold.clamp(0.0, 1.0), 0.0),
             Self::Gradient => Vec4::new(2.0, 0.0, 0.0, 0.0),
             Self::Additive => Vec4::new(3.0, 0.0, 0.0, 0.0),
+            Self::Bands { width, jitter } => Vec4::new(4.0, jitter.max(0.0), width.max(0.0), 0.0),
         }
     }
 }
@@ -848,7 +905,18 @@ impl PhotonRingPattern {
         );
         (colors, params, self.edge.pack())
     }
+
+    /// Packs the animation for [`LensData::ring_motion`] at `elapsed` seconds:
+    /// `(clock, shimmer rate, drift, 0)`. The clock wraps at
+    /// [`RING_CLOCK_PERIOD_SECS`] to stay precise in `f32`.
+    pub fn motion(&self, elapsed: f64) -> Vec4 {
+        let clock = elapsed.rem_euclid(RING_CLOCK_PERIOD_SECS) as f32;
+        Vec4::new(clock, self.shimmer_hz.max(0.0), self.drift, 0.0)
+    }
 }
+
+/// Period the photon-ring animation clock wraps at, in seconds.
+pub const RING_CLOCK_PERIOD_SECS: f64 = 3600.0;
 
 /// World-space side length of the square scene-capture canvas for a viewport of
 /// the given world size. The canvas is axis-aligned and must cover the viewport
@@ -885,13 +953,17 @@ impl LensGather {
         }
 
         let center = gt.translation().truncate();
-        // Z-rotation of the hole entity, used by the shader to turn the photon
-        // ring pattern with the hole; the pixel grid stays screen-aligned.
+        // Z-rotation of the hole entity: turns the photon ring pattern, and
+        // the pixel grid when it is the hole's own.
         let rotation = gt.rotation().to_euler(EulerRot::ZYX).0;
         let (ring_colors, ring_pattern, ring_edge) = hole.photon_ring_pattern.as_ref().map_or(
             ([Vec4::ZERO; MAX_RING_COLORS], Vec4::ZERO, Vec4::ZERO),
             PhotonRingPattern::pack,
         );
+        let ring_motion = hole
+            .photon_ring_pattern
+            .as_ref()
+            .map_or(Vec4::ZERO, |pattern| pattern.motion(elapsed));
 
         // Larger, brighter holes win a slot first when the cap is exceeded.
         let influence = hole.size * hole.photon_ring_intensity;
@@ -899,10 +971,10 @@ impl LensGather {
             influence,
             LensData {
                 center_size_shadow: Vec4::new(center.x, center.y, hole.size, hole.shadow_radius),
-                // `strength_ring.x` (deflection) is unused by the display shader;
-                // the deflection comes from the entity's `LightDeflector`.
+                // The deflection comes from the entity's `LightDeflector`, not
+                // from this row.
                 strength_ring: Vec4::new(
-                    0.0,
+                    hole.pixel_grid.mode(),
                     hole.photon_ring_width,
                     hole.photon_ring_intensity,
                     rotation,
@@ -912,6 +984,7 @@ impl LensGather {
                 ring_colors,
                 ring_pattern,
                 ring_edge,
+                ring_motion,
             },
         ));
     }
@@ -1106,7 +1179,7 @@ mod photon_ring_pattern_tests {
             streak_length: 0.0,
             scatter: 2.0,
             seed: 7,
-            edge: RingEdge::default(),
+            ..default()
         };
         let (_, params, _) = pattern.pack();
         assert_eq!(params.y, 1.0);
@@ -1115,8 +1188,44 @@ mod photon_ring_pattern_tests {
     }
 
     #[test]
+    fn motion_wraps_its_clock_and_never_shimmers_backwards() {
+        let pattern = PhotonRingPattern {
+            shimmer_hz: -3.0,
+            drift: -2.0,
+            ..default()
+        };
+        let elapsed = RING_CLOCK_PERIOD_SECS + 1.5;
+        let motion = pattern.motion(elapsed);
+        assert_eq!(motion.x, 1.5);
+        assert_eq!(motion.y, 0.0);
+        assert_eq!(motion.z, pattern.drift);
+    }
+
+    #[test]
+    fn a_default_pattern_holds_still() {
+        let motion = PhotonRingPattern::default().motion(12.0);
+        assert_eq!((motion.y, motion.z), (0.0, 0.0));
+    }
+
+    #[test]
     fn cutoff_edge_clamps_its_threshold() {
         assert_eq!(RingEdge::Cutoff(1.5).pack(), Vec4::new(1.0, 0.0, 1.0, 0.0));
+    }
+
+    #[test]
+    fn bands_edge_packs_jitter_and_width_floored_at_zero() {
+        let packed = RingEdge::Bands {
+            width: 2.0,
+            jitter: 0.5,
+        }
+        .pack();
+        assert_eq!(packed, Vec4::new(4.0, 0.5, 2.0, 0.0));
+        let negative = RingEdge::Bands {
+            width: -1.0,
+            jitter: -1.0,
+        }
+        .pack();
+        assert_eq!(negative, Vec4::new(4.0, 0.0, 0.0, 0.0));
     }
 
     #[test]
@@ -1190,6 +1299,24 @@ mod lensing_gather_tests {
 
     #[derive(Component)]
     struct Mover;
+
+    #[test]
+    fn pixel_grid_reaches_lens_and_disc() {
+        for grid in [PixelGrid::Screen, PixelGrid::Hole] {
+            let hole = BlackHoleOverlay {
+                size: 1.0,
+                disc: Some(AccretionDisc::default()),
+                pixel_grid: grid,
+                ..default()
+            };
+            let mut gather = LensGather::default();
+            gather.push(&hole, &GlobalTransform::default(), 0.0);
+            let (lenses, discs) = gather.finish();
+            assert_eq!(lenses[0].strength_ring.x, grid.mode());
+            assert_eq!(discs[0].axis_scale.z, grid.mode());
+        }
+        assert_ne!(PixelGrid::Screen.mode(), PixelGrid::Hole.mode());
+    }
 
     fn move_before_gather(mut q_movers: Query<&mut Transform, With<Mover>>) {
         for mut transform in &mut q_movers {

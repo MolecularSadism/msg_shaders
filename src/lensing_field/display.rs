@@ -537,6 +537,7 @@ fn prepare_lensing_display_uniforms(
             ring_colors: extracted.lens_ring_colors[i],
             ring_pattern: extracted.lens_ring_pattern[i],
             ring_edge: extracted.lens_ring_edge[i],
+            ring_motion: extracted.lens_ring_motion[i],
         })
         .collect();
     let disc_count = (extracted.disc_count as usize).min(MAX_DISCS);

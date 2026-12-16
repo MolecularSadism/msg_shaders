@@ -152,7 +152,7 @@ impl Material2d for BlackHoleMaterial {
 /// Kept in sync with the `array<LensData, …>` size in `lensing_display.wgsl`.
 pub const MAX_LENSES: usize = 64;
 
-/// One lens packed for the combined-field shader. Eleven 16-byte rows (176 B).
+/// One lens packed for the combined-field shader. Twelve 16-byte rows (192 B).
 ///
 /// Components are packed into `vec4`s to keep a tight, alignment-friendly layout
 /// for the uniform array; the shader unpacks them by field index.
@@ -161,9 +161,9 @@ pub struct LensData {
     /// `xy` = world center, `z` = halo radius (`size`), `w` = `shadow_radius`
     /// (event-horizon radius as a fraction of the halo).
     pub center_size_shadow: Vec4,
-    /// `x` = lensing strength, `y` = photon ring width, `z` = photon ring
-    /// intensity, `w` = hole z-rotation (radians), used to rotate the pixel-snap
-    /// grid into the hole's own frame.
+    /// `x` = pixel grid (0 screen, 1 the hole's own), `y` = photon ring width,
+    /// `z` = photon ring intensity, `w` = hole z-rotation (radians), which turns
+    /// the ring pattern and the hole's own pixel grid.
     pub strength_ring: Vec4,
     pub photon_ring_color: Vec4,
     pub black_color: Vec4,
@@ -175,6 +175,9 @@ pub struct LensData {
     pub ring_pattern: Vec4,
     /// [`RingEdge`](crate::RingEdge) packed by `RingEdge::pack`.
     pub ring_edge: Vec4,
+    /// Ring animation packed by
+    /// [`PhotonRingPattern::motion`](crate::PhotonRingPattern::motion).
+    pub ring_motion: Vec4,
 }
 
 impl Default for LensData {
@@ -187,6 +190,7 @@ impl Default for LensData {
             ring_colors: [Vec4::ZERO; MAX_RING_COLORS],
             ring_pattern: Vec4::ZERO,
             ring_edge: Vec4::ZERO,
+            ring_motion: Vec4::ZERO,
         }
     }
 }
@@ -217,7 +221,8 @@ pub struct DiscData {
     /// which the hole draws nothing.
     pub center_rotation_bound: Vec4,
     /// `xy` = world units per centered-UV unit along the hole's local axes; a
-    /// negative component mirrors that axis. `zw` unused.
+    /// negative component mirrors that axis. `z` = pixel grid (0 screen, 1 the
+    /// hole's own), `w` unused.
     pub axis_scale: Vec4,
 }
 
@@ -226,7 +231,7 @@ impl Default for DiscData {
         Self {
             params: BlackHoleUniforms::default(),
             center_rotation_bound: Vec4::ZERO,
-            axis_scale: Vec4::ONE,
+            axis_scale: Vec4::new(1.0, 1.0, 0.0, 0.0),
         }
     }
 }

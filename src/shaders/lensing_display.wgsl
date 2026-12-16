@@ -32,7 +32,8 @@
 struct LensData {
     // xy = world center, z = halo radius (`size`), w = shadow_radius.
     center_size_shadow: vec4<f32>,
-    // x = lensing_strength, y = photon_ring_width, z = photon_ring_intensity.
+    // x = pixel grid (0 screen, 1 hole), y = photon_ring_width,
+    // z = photon_ring_intensity, w = z-rotation (radians).
     strength_ring: vec4<f32>,
     photon_ring_color: vec4<f32>,
     black_color: vec4<f32>,
@@ -41,9 +42,14 @@ struct LensData {
     // x = ring color count (0 = photon_ring_color only), y = streak length in
     // art pixels, z = scatter fraction, w = seed.
     ring_pattern: vec4<f32>,
-    // x = edge mode (0 dither, 1 cutoff, 2 gradient, 3 additive), y = dither
-    // pattern, z = cutoff threshold. Read only when `ring_pattern.x > 0`.
+    // x = edge mode (0 dither, 1 cutoff, 2 gradient, 3 additive, 4 bands),
+    // y = dither pattern (dither) or jitter in bands (bands), z = cutoff
+    // threshold (cutoff) or rim width in art pixels (bands). Read only when
+    // `ring_pattern.x > 0`.
     ring_edge: vec4<f32>,
+    // x = animation clock in seconds, y = shimmer rate (changes per second per
+    // cell, 0 = still), z = drift along the ring in art pixels per second.
+    ring_motion: vec4<f32>,
 };
 
 const MAX_LENSES: u32 = 64u;
@@ -55,7 +61,7 @@ struct DiscData {
     // the hole draws nothing.
     center_rotation_bound: vec4<f32>,
     // xy = world units per centered-UV unit along the hole's local axes; a
-    // negative component mirrors that axis.
+    // negative component mirrors that axis. z = pixel grid (0 screen, 1 hole).
     axis_scale: vec4<f32>,
 };
 
@@ -392,6 +398,19 @@ fn hash3_01(a: i32, b: i32, c: u32) -> f32 {
 // of `ring_pattern.y` cells along each row, measured from the hole's rotated
 // axis so the pattern turns with the hole; a streak shares one color, and a
 // `ring_pattern.z` fraction of cells picks its own.
+// Shimmer beat of lens `i`'s cell `cell_index`: advances `ring_motion.y` times
+// a second, each cell on its own phase, so a cell's random choices change at
+// most that often and never in step with its neighbours. `0` while still.
+fn shimmer_beat(i: u32, cell_index: vec2<f32>) -> u32 {
+    let motion = u.lenses[i].ring_motion;
+    if motion.y <= 0.0 {
+        return 0u;
+    }
+    let index = vec2<i32>(cell_index);
+    let phase = hash3_01(index.x, index.y, u32(u.lenses[i].ring_pattern.w) ^ 0x165667b1u);
+    return u32(floor(motion.x * motion.y + phase));
+}
+
 fn ring_color(
     i: u32,
     snapped: vec2<f32>,
@@ -409,21 +428,47 @@ fn ring_color(
     let unit = max(cell, 1e-6);
     let dist = length(snapped);
     let row = i32(floor((dist - edge) / unit));
-    let arc = (atan2(snapped.y, snapped.x) - angle) * dist / unit;
+    let motion = u.lenses[i].ring_motion;
+    let arc = (atan2(snapped.y, snapped.x) - angle) * dist / unit + motion.x * motion.z;
     let streak = i32(floor(arc / pattern.y));
     var pick = hash3_01(row, streak, seed);
     let scatter = vec2<i32>(cell_index);
-    if hash3_01(scatter.x, scatter.y, seed ^ 0x9e3779b9u) < pattern.z {
-        pick = hash3_01(scatter.x, scatter.y, seed ^ 0x85ebca6bu);
+    let beat = hash_u32(shimmer_beat(i, cell_index));
+    if hash3_01(scatter.x, scatter.y, seed ^ 0x9e3779b9u ^ beat) < pattern.z {
+        pick = hash3_01(scatter.x, scatter.y, seed ^ 0x85ebca6bu ^ beat);
     }
     let index = min(u32(pick * f32(count)), count - 1u);
     return u.lenses[i].ring_colors[index].rgb;
 }
 
-// One art-pixel cell of the screen grid: its index and its center in world space.
+// Band of lens `i`'s banded rim (`RingEdge::Bands`) at a cell `rim` art pixels
+// out from the shadow edge, or -1 past the rim. The rim is `ring_edge.z` art
+// pixels wide, one equal band per ring color, the first innermost. Each cell
+// moves its band boundaries by its own offset of up to half `ring_edge.y`
+// bands either way, so neighbouring colors mix and the outer edge frays; the
+// innermost band never opens a gap at the horizon. The offset is keyed to the
+// art pixel of the hole's own frame holding the cell center (`snapped`, turned
+// back by `angle`), so the pattern rides and turns with the hole on either
+// grid, and a hole that changes size shifts its cells across the boundaries.
+fn rim_band(i: u32, rim: f32, snapped: vec2<f32>, angle: f32, cell: f32) -> i32 {
+    let lens = u.lenses[i];
+    let count = i32(lens.ring_pattern.x);
+    let width = max(lens.ring_edge.z, 1e-5);
+    let index = vec2<i32>(floor(px::rotate2d(snapped, -angle) / max(cell, 1e-6)));
+    let beat = hash_u32(shimmer_beat(i, vec2<f32>(index)));
+    let noise = hash3_01(index.x, index.y, u32(lens.ring_pattern.w) ^ 0x27d4eb2du ^ beat) - 0.5;
+    let band = i32(floor(rim / width * f32(count) + noise * lens.ring_edge.y));
+    if band >= count {
+        return -1;
+    }
+    return max(band, 0);
+}
+
+// One art-pixel cell of the screen grid: its index and its center's world-space
+// offset from the grid's anchor pixel.
 struct ScreenCell {
     index: vec2<f32>,
-    world: vec2<f32>,
+    offset: vec2<f32>,
 };
 
 // The art-pixel cell holding the fragment at `frag_px` (pixel-center
@@ -432,19 +477,51 @@ struct ScreenCell {
 // laid out in screen pixels, so every cell edge falls between pixels and every
 // cell covers exactly the same square block of them, at any sub-pixel anchor
 // position and any camera or hole rotation.
+//
+// The offset is measured from the anchor pixel, not from `anchor` itself, so it
+// depends only on the cell index: a hole drifting by less than a pixel shades
+// every cell the same, and its whole pattern steps one screen pixel at a time.
 fn screen_cell(frag_px: vec2<f32>, anchor: vec2<f32>) -> ScreenCell {
     let target_size = u.target_size;
     let n = u.art_pixel_scale;
     let anchor_px = round(uv_from_world(anchor) * target_size);
     let index = floor((frag_px - anchor_px) / n);
     let center_px = anchor_px + (index + vec2<f32>(0.5)) * n;
-    return ScreenCell(index, world_from_uv(center_px / target_size));
+    let offset = world_from_uv(center_px / target_size) - world_from_uv(anchor_px / target_size);
+    return ScreenCell(index, offset);
+}
+
+// The art-pixel cell holding `world` on a grid of `cell`-sized squares turned by
+// `angle` and anchored on `anchor`: the hole's own pixels, which rotate with it.
+// The cells cannot line up with screen pixels, so each screen pixel takes the
+// cell its center falls in, as a rotated sprite does.
+fn hole_cell(world: vec2<f32>, anchor: vec2<f32>, angle: f32, cell: f32) -> ScreenCell {
+    let local = px::rotate2d(world - anchor, -angle);
+    let index = floor(local / cell);
+    let offset = px::rotate2d((index + vec2<f32>(0.5)) * cell, angle);
+    return ScreenCell(index, offset);
+}
+
+// The cell holding the fragment on the grid `mode` selects: the screen's (0) or
+// the hole's own, turned by `angle` (1).
+fn grid_cell(
+    mode: f32,
+    world: vec2<f32>,
+    frag_px: vec2<f32>,
+    anchor: vec2<f32>,
+    angle: f32,
+    cell: f32,
+) -> ScreenCell {
+    if mode > 0.5 {
+        return hole_cell(world, anchor, angle, cell);
+    }
+    return screen_cell(frag_px, anchor);
 }
 
 // The accretion discs covering `world`, composited in order,
-// premultiplied. Each is snapped to the screen's art-pixel grid anchored on its
-// center, as a mesh on the pixel canvas would be.
-fn discs_at(world: vec2<f32>, frag_px: vec2<f32>) -> vec4<f32> {
+// premultiplied. Each is snapped to its art-pixel grid anchored on its center,
+// as a mesh on the pixel canvas would be.
+fn discs_at(world: vec2<f32>, frag_px: vec2<f32>, cell: f32) -> vec4<f32> {
     var out = vec4<f32>(0.0);
     let quantize = bh::QuantizeParams(
         u.quantization.palette_size,
@@ -459,8 +536,15 @@ fn discs_at(world: vec2<f32>, frag_px: vec2<f32>) -> vec4<f32> {
         if length(centered) > disc.center_rotation_bound.w {
             continue;
         }
-        let screen = screen_cell(frag_px, disc.center_rotation_bound.xy);
-        let snapped = screen.world - disc.center_rotation_bound.xy;
+        let screen = grid_cell(
+            disc.axis_scale.z,
+            world,
+            frag_px,
+            disc.center_rotation_bound.xy,
+            disc.center_rotation_bound.z,
+            cell,
+        );
+        let snapped = screen.offset;
         let local = px::rotate2d(snapped, -disc.center_rotation_bound.z) / disc.axis_scale.xy;
         // The material's quad UV: V points down, `centered = (uv - 0.5) * outer_scale`.
         let src_uv = vec2<f32>(local.x, -local.y) / disc.params.outer_scale + vec2<f32>(0.5);
@@ -487,7 +571,9 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
 // pass is scissored to the discs' screen bounds.
 @fragment
 fn disc_fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
-    return discs_at(world_from_uv(in.uv), in.position.xy);
+    let world = world_from_uv(in.uv);
+    let cell = u.art_pixel_scale * px::world_units_per_pixel(world);
+    return discs_at(world, in.position.xy, cell);
 }
 
 // The lensed scene with every lens's photon ring and event horizon on top.
@@ -519,14 +605,13 @@ fn warped(world: vec2<f32>, frag_px: vec2<f32>, cell: f32) -> vec4<f32> {
             continue;
         }
 
-        // Snap to the screen's art-pixel grid anchored on the hole's center —
-        // the grid the accretion disc uses — so the horizon, ring and disc share
-        // one set of pixel blocks. Neither the hole's nor the camera's rotation
-        // turns the grid; the hole's only turns the ring pattern (`ring_color`).
-        // A whole art-pixel cell shares one snapped offset, so the horizon disc
+        // Snap to the hole's art-pixel grid anchored on its center — the grid
+        // its accretion disc uses — so the horizon, ring and disc share one set
+        // of pixel blocks: the screen's, or the hole's own turned with it. A
+        // whole art-pixel cell shares one snapped offset, so the horizon disc
         // and ring band step in pixel blocks, not smooth circles.
-        let screen = screen_cell(frag_px, center);
-        let snapped = screen.world - center;
+        let screen = grid_cell(lens.strength_ring.x, world, frag_px, center, angle, cell);
+        let snapped = screen.offset;
         let r = length(snapped) / size; // ring band, measured from the cell center
 
         // EVENT HORIZON: solid black wherever a cell's *center* lies inside the
@@ -552,7 +637,17 @@ fn warped(world: vec2<f32>, frag_px: vec2<f32>, cell: f32) -> vec4<f32> {
         let ring_i = ring_t2 * ring_t2 * lens.strength_ring.z;
         let mode = u32(lens.ring_edge.x);
         let patterned = lens.ring_pattern.x > 0.0;
-        if ring_i > 0.0 {
+        if patterned && mode == 4u {
+            // Banded rim: measured in art pixels from the shadow edge, not
+            // from the glow, so it keeps its pixel width at every hole size.
+            if !in_horizon {
+                let band = rim_band(i, (length(snapped) - shadow_world) / cell, snapped, angle, cell);
+                if band >= 0 {
+                    over_alpha = 1.0;
+                    over_color = lens.ring_colors[u32(band)].rgb;
+                }
+            }
+        } else if ring_i > 0.0 {
             let color = ring_color(i, snapped, screen.index, angle, rs * size, cell);
             if !patterned || mode == 3u {
                 ring_accum += color * ring_i;
@@ -561,7 +656,14 @@ fn warped(world: vec2<f32>, frag_px: vec2<f32>, cell: f32) -> vec4<f32> {
                 let coverage = min(ring_i, 1.0);
                 var alpha = coverage;
                 if mode == 0u {
-                    let threshold = cq::get_dither_threshold_raw(screen.index, u32(lens.ring_edge.y));
+                    var threshold = cq::get_dither_threshold_raw(screen.index, u32(lens.ring_edge.y));
+                    if lens.ring_motion.y > 0.0 {
+                        // Shimmering: the cell's threshold moves each beat, so the
+                        // dithered edge twinkles at the shimmer rate.
+                        let index = vec2<i32>(screen.index);
+                        let beat = hash_u32(shimmer_beat(i, screen.index));
+                        threshold = fract(threshold + hash3_01(index.x, index.y, beat ^ 0x2545f491u));
+                    }
                     alpha = select(0.0, 1.0, coverage > threshold);
                 } else if mode == 1u {
                     alpha = select(0.0, 1.0, coverage >= lens.ring_edge.z);

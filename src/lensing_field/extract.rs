@@ -79,6 +79,7 @@ pub struct ExtractedLensingField {
     pub lens_ring_colors: [[Vec4; MAX_RING_COLORS]; MAX_LENSES],
     pub lens_ring_pattern: [Vec4; MAX_LENSES],
     pub lens_ring_edge: [Vec4; MAX_LENSES],
+    pub lens_ring_motion: [Vec4; MAX_LENSES],
     /// Palette for quantizing the photon-ring / shadow-edge region of the
     /// display pass. `palette_size == 0` disables quantization.
     pub ring_quantization: ColorQuantizeUniforms,
@@ -111,6 +112,7 @@ impl Default for ExtractedLensingField {
             lens_ring_colors: [[Vec4::ZERO; MAX_RING_COLORS]; MAX_LENSES],
             lens_ring_pattern: [Vec4::ZERO; MAX_LENSES],
             lens_ring_edge: [Vec4::ZERO; MAX_LENSES],
+            lens_ring_motion: [Vec4::ZERO; MAX_LENSES],
             ring_quantization: ColorQuantizeUniforms::default(),
             ring_quantization_lut: Handle::default(),
             lens_count: 0,
@@ -142,6 +144,7 @@ pub struct LensingFieldExtractSource {
     pub lens_ring_colors: [[Vec4; MAX_RING_COLORS]; MAX_LENSES],
     pub lens_ring_pattern: [Vec4; MAX_LENSES],
     pub lens_ring_edge: [Vec4; MAX_LENSES],
+    pub lens_ring_motion: [Vec4; MAX_LENSES],
     pub ring_quantization: ColorQuantizeUniforms,
     /// Baked nearest-palette LUT for `ring_quantization`, rebuilt only when the
     /// palette changes (see `drive_lensing`).
@@ -169,6 +172,7 @@ impl Default for LensingFieldExtractSource {
             lens_ring_colors: [[Vec4::ZERO; MAX_RING_COLORS]; MAX_LENSES],
             lens_ring_pattern: [Vec4::ZERO; MAX_LENSES],
             lens_ring_edge: [Vec4::ZERO; MAX_LENSES],
+            lens_ring_motion: [Vec4::ZERO; MAX_LENSES],
             ring_quantization: ColorQuantizeUniforms::default(),
             ring_quantization_lut: Handle::default(),
             discs: [DiscData::default(); MAX_DISCS],
@@ -244,6 +248,7 @@ fn rebuild_extracted_lensing_field(
         lens_ring_colors: source.lens_ring_colors,
         lens_ring_pattern: source.lens_ring_pattern,
         lens_ring_edge: source.lens_ring_edge,
+        lens_ring_motion: source.lens_ring_motion,
         lens_black_color: source.lens_black_color,
         ring_quantization: source.ring_quantization,
         ring_quantization_lut: source.ring_quantization_lut.clone(),
@@ -286,6 +291,7 @@ pub fn update_lensing_field_source(
     let mut ring_colors = [[Vec4::ZERO; MAX_RING_COLORS]; MAX_LENSES];
     let mut ring_pattern = [Vec4::ZERO; MAX_LENSES];
     let mut ring_edge = [Vec4::ZERO; MAX_LENSES];
+    let mut ring_motion = [Vec4::ZERO; MAX_LENSES];
     for (i, lens) in lenses.iter().take(MAX_LENSES).enumerate() {
         css[i] = lens.center_size_shadow;
         sr[i] = lens.strength_ring;
@@ -293,6 +299,7 @@ pub fn update_lensing_field_source(
         ring_colors[i] = lens.ring_colors;
         ring_pattern[i] = lens.ring_pattern;
         ring_edge[i] = lens.ring_edge;
+        ring_motion[i] = lens.ring_motion;
         black[i] = lens.snapped_to(&ring_quantization).black_color;
     }
     source.lens_center_size_shadow = css;
@@ -302,4 +309,5 @@ pub fn update_lensing_field_source(
     source.lens_ring_colors = ring_colors;
     source.lens_ring_pattern = ring_pattern;
     source.lens_ring_edge = ring_edge;
+    source.lens_ring_motion = ring_motion;
 }
