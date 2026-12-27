@@ -5,7 +5,7 @@
 
 use bevy::{
     prelude::*,
-    render::extract_resource::{ExtractResource, ExtractResourcePlugin},
+    render::extract_resource::{ExtractResource, ExtractResourcePlugin, extract_resource},
 };
 
 use crate::{
@@ -218,7 +218,9 @@ impl Plugin for LensingFieldExtractPlugin {
 
         // Populate `ExtractedLensingField` in the render world from the
         // extracted source. This system runs in `ExtractSchedule`, so the
-        // render-world resource is ready before Prepare.
+        // render-world resource is ready before Prepare. Ordered after the
+        // source's own extraction: run first, it draws the previous frame's
+        // lenses under this frame's camera.
         let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) else {
             return;
         };
@@ -226,7 +228,9 @@ impl Plugin for LensingFieldExtractPlugin {
         render_app.init_resource::<ExtractedLensingField>();
         render_app.add_systems(
             bevy::render::ExtractSchedule,
-            rebuild_extracted_lensing_field.run_if(resource_exists::<LensingFieldExtractSource>),
+            rebuild_extracted_lensing_field
+                .after(extract_resource::<LensingFieldExtractSource, ()>)
+                .run_if(resource_exists::<LensingFieldExtractSource>),
         );
     }
 }
@@ -310,4 +314,59 @@ pub fn update_lensing_field_source(
     source.lens_ring_pattern = ring_pattern;
     source.lens_ring_edge = ring_edge;
     source.lens_ring_motion = ring_motion;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use bevy::ecs::schedule::ScheduleLabel;
+    use bevy::render::{
+        ExtractSchedule, MainWorld, Render, RenderApp, extract_plugin::ExtractPlugin,
+    };
+
+    use super::*;
+
+    /// Another plugin's extraction that keeps the main world to itself for a while, as a write
+    /// back to the main world does.
+    fn hold_main_world(_main_world: ResMut<MainWorld>) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    /// The lensing extraction between two that hold up every other read of the main world.
+    struct ContendedExtractPlugin;
+
+    impl Plugin for ContendedExtractPlugin {
+        fn build(&self, app: &mut App) {
+            app.add_plugins((MinimalPlugins, ExtractPlugin::default()));
+            let render_app = app.sub_app_mut(RenderApp);
+            // Applies the extraction's commands, as `RenderPlugin` has it do.
+            render_app.update_schedule = Some(Render.intern());
+            render_app.add_systems(ExtractSchedule, hold_main_world);
+            app.add_plugins(LensingFieldExtractPlugin);
+            app.sub_app_mut(RenderApp)
+                .add_systems(ExtractSchedule, hold_main_world);
+        }
+    }
+
+    #[test]
+    fn a_frame_draws_the_lenses_it_gathered_while_extraction_is_held_up() {
+        let mut app = App::new();
+        app.add_plugins(ContendedExtractPlugin);
+        // The first extraction inserts the render world's copy through commands.
+        app.update();
+        for frame in 1..=20 {
+            let center = Vec4::splat(frame as f32);
+            let mut source = app.world_mut().resource_mut::<LensingFieldExtractSource>();
+            source.lens_center_size_shadow[0] = center;
+            source.sources[0].geom_a = center;
+            app.update();
+            let drawn = app
+                .sub_app(RenderApp)
+                .world()
+                .resource::<ExtractedLensingField>();
+            assert_eq!(drawn.lens_center_size_shadow[0], center, "frame {frame}");
+            assert_eq!(drawn.sources[0].geom_a, center, "frame {frame}");
+        }
+    }
 }
